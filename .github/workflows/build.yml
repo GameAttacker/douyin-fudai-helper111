@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # tag 构建时 softprops/action-gh-release 需要写权限
+  contents: write   # 自动发 Release 必须有写权限
 
 jobs:
   build:
@@ -39,16 +39,26 @@ jobs:
           fi
           ls "$THEOS/sdks"
 
-
-      - name: Set version from tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      # 核心改动 1：自动提取版本号。如果是推 main，读 control 文件；如果是打 Tag，读 Tag 名
+      - name: Read Version
+        id: get_version
         run: |
-          VER="${GITHUB_REF_NAME#v}"
-          echo "Injecting version: $VER"
-          sed -i -E "s/^Version:.*/Version: ${VER}/" control
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG_NAME="${{ github.ref_name }}"
+            VERSION="${TAG_NAME#v}"
+          else
+            VERSION=$(grep '^Version:' control | awk '{print $2}')
+            TAG_NAME="v$VERSION"
+          fi
+          
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          echo "TAG_NAME=$TAG_NAME" >> $GITHUB_ENV
+          echo "Detected Version: $VERSION, Tag: $TAG_NAME"
+          
+          # 强行把 control 里的版本同步，保证编译出来的 deb 版本一致
+          sed -i -E "s/^Version:.*/Version: ${VERSION}/" control
           grep '^Version:' control
 
-          
       - name: Build (rootless)
         run: |
           set -e
@@ -62,7 +72,6 @@ jobs:
           cp -v packages/*.deb out/
           ls -la out
           sha256sum out/*.deb
-          # 依赖信息一起带走,便于装机排查
           DEB=$(ls out/*.deb | head -n1)
           dpkg-deb -I "$DEB" > out/control.txt
 
@@ -74,12 +83,13 @@ jobs:
           path: out/*
           if-no-files-found: error
 
-      - name: Publish release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
+      # 核心改动 2：只要推了 main，或者推了 tag，统统发 Release
+      - name: Publish release
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
+          tag_name: ${{ env.TAG_NAME }}
+          name: Release ${{ env.TAG_NAME }}
           draft: false
           prerelease: false
           generate_release_notes: true
