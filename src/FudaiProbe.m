@@ -4,6 +4,8 @@
 
 #import "FudaiProbe.h"
 #import <objc/runtime.h>
+#import <ctype.h>
+#import <os/lock.h>
 
 @interface FudaiProbe ()
 @property (strong, nonatomic, readwrite) FudaiProbeResult *result;
@@ -11,19 +13,40 @@
 
 static const NSUInteger kTopLimit = 60;
 
-#pragma mark - 关键词族
+#pragma mark - 关键词族(纯 C 匹配,避免为十几万个类名创建 NSString)
 
-static NSArray<NSString *> *FuBagKeywords(void) {
-    return @[@"chest", @"treasure", @"luckybag", @"fudai", @"lottery",
-             @"redpacket", @"welfare", @"prize", @"jackpot"];
+static const char *const kFuBagKeys[] = {
+    "chest", "treasure", "luckybag", "fudai", "lottery",
+    "redpacket", "welfare", "prize", "jackpot"
+};
+static const char *const kFuLiveKeys[] = {
+    "htslive", "ieslive", "liveroom", "liveaudience"
+};
+static const char *const kFuCommentKeys[] = {
+    "livecomment", "danmaku", "sendcomment", "commentinput", "barrage"
+};
+#define FU_KEY_COUNT(arr) (sizeof(arr) / sizeof((arr)[0]))
+
+// 大小写不敏感子串匹配:全程走 C 字符串,零 Objective-C 对象分配。
+// 原实现每个类名创建 NSString + lowercaseString + 19 次 rangeOfString,
+// 十几万个类会在无 autoreleasepool 的后台线程堆积数百万临时对象,
+// iOS 14 上直接卡死直至被 jetsam 杀进程(表现为"启动约10s闪退")。
+static BOOL FuCStrContainsCI(const char *s, const char *sub) {
+    if (!s || !sub || !*sub) return NO;
+    for (const char *p = s; *p; p++) {
+        const char *a = p, *b = sub;
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { a++; b++; }
+        if (!*b) return YES;
+    }
+    return NO;
 }
 
-static NSArray<NSString *> *FuLiveKeywords(void) {
-    return @[@"htslive", @"ieslive", @"liveroom", @"liveaudience", @"liveroom"];
-}
-
-static NSArray<NSString *> *FuCommentKeywords(void) {
-    return @[@"livecomment", @"danmaku", @"sendcomment", @"commentinput", @"barrage"];
+static BOOL FuNameMatchesKeys(const char *name,
+                              const char *const *keys, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (FuCStrContainsCI(name, keys[i])) return YES;
+    }
+    return NO;
 }
 
 /// 40.7.0 二进制 ObjC 元数据实测存在(见 docs/class-probe-evidence.md)
@@ -100,54 +123,66 @@ static NSArray<NSString *> *FuVerifiedSeeds(void) {
 }
 
 - (void)runAsync {
+    // 防止重复触发(启动时 + 手动按钮)叠加占满 CPU:同一时刻只允许一次探测。
+    static os_unfair_lock probeLock = OS_UNFAIR_LOCK_INIT;
+    static BOOL probeRunning = NO;
+    os_unfair_lock_lock(&probeLock);
+    if (probeRunning) {
+        os_unfair_lock_unlock(&probeLock);
+        FuLog(@"探测进行中,忽略重复触发");
+        return;
+    }
+    probeRunning = YES;
+    os_unfair_lock_unlock(&probeLock);
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         [self run];
+        os_unfair_lock_lock(&probeLock);
+        probeRunning = NO;
+        os_unfair_lock_unlock(&probeLock);
     });
 }
 
-static BOOL FuNameHasKeyword(NSString *lowerName, NSArray<NSString *> *keywords) {
-    for (NSString *key in keywords) {
-        if ([lowerName rangeOfString:key].location != NSNotFound) return YES;
-    }
-    return NO;
-}
-
 - (void)run {
+    // 整个扫描跑在自己的 autoreleasepool 里:即使产生临时对象也在函数结束时
+    // 一次性释放,不会堆积到后台线程的无池状态。
+    @autoreleasepool {
     NSDate *start = [NSDate date];
     int count = objc_getClassList(NULL, 0);
     if (count <= 0) {
         self.result.note = @"探测失败:类表为空";
         return;
     }
-    Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
+    // 异常上限:正常抖音十万级,设 30 万兜底防止畸形类表把内存吃爆。
+    const int kMaxClasses = 300000;
+    int allocCount = count > kMaxClasses ? kMaxClasses : count;
+    Class *classes = (Class *)malloc(sizeof(Class) * (size_t)allocCount);
     if (!classes) {
         self.result.note = @"探测失败:内存不足";
         return;
     }
-    count = objc_getClassList(classes, count);
+    count = objc_getClassList(classes, allocCount);
+    if (count > allocCount) count = allocCount;
 
     NSMutableArray<NSDictionary *> *bag = [NSMutableArray array];
     NSMutableArray<NSDictionary *> *live = [NSMutableArray array];
     NSMutableArray<NSDictionary *> *comment = [NSMutableArray array];
     NSMutableSet<NSString *> *present = [NSMutableSet set];
 
-    NSArray<NSString *> *bagKeys = FuBagKeywords();
-    NSArray<NSString *> *liveKeys = FuLiveKeywords();
-    NSArray<NSString *> *commentKeys = FuCommentKeywords();
-
+    // 纯 C 匹配:只在命中关键词的类上才创建 NSString(命中量通常数十个)。
     for (int i = 0; i < count; i++) {
         Class cls = classes[i];
         if (!cls) continue;
         const char *name = class_getName(cls);
-        if (!name) continue;
+        if (!name || !*name) continue;
+
+        BOOL isBag = FuNameMatchesKeys(name, kFuBagKeys, FU_KEY_COUNT(kFuBagKeys));
+        BOOL isLive = FuNameMatchesKeys(name, kFuLiveKeys, FU_KEY_COUNT(kFuLiveKeys));
+        BOOL isComment = FuNameMatchesKeys(name, kFuCommentKeys, FU_KEY_COUNT(kFuCommentKeys));
+        if (!isBag && !isLive && !isComment) continue;
+
         NSString *className = [NSString stringWithUTF8String:name];
         if (!className.length) continue;
-        NSString *lower = className.lowercaseString;
-
-        BOOL isBag = FuNameHasKeyword(lower, bagKeys);
-        BOOL isLive = FuNameHasKeyword(lower, liveKeys);
-        BOOL isComment = FuNameHasKeyword(lower, commentKeys);
-        if (!isBag && !isLive && !isComment) continue;
 
         unsigned int methodCount = 0;
         Method *methods = class_copyMethodList(cls, &methodCount);
@@ -208,6 +243,7 @@ static BOOL FuNameHasKeyword(NSString *lowerName, NSArray<NSString *> *keywords)
         FuLog(@"版本提示:%lu 个实测种子类缺失,可能不是 40.7.0 或元数据被裁剪",
               (unsigned long)res.seedMissing.count);
     }
+    } // @autoreleasepool
 }
 
 @end

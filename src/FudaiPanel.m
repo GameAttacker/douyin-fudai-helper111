@@ -989,6 +989,11 @@ static UIViewController *FuActivePanel = nil;
             FuLog(@"打开面板失败:没有可用宿主控制器");
             return;
         }
+        // 宿主正在呈现/被呈现或不在 window 层级时,present 会抛 NSInvalidArgumentException
+        if (host.isBeingPresented || host.isBeingDismissed || host.presentingViewController.isBeingPresented) {
+            FuLog(@"打开面板跳过:宿主处于转场态");
+            return;
+        }
         FuPanelVC *vc = [[FuPanelVC alloc] init];
         vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
         vc.modalTransitionStyle = UIModalTransitionStyleCoverVertical;
@@ -997,9 +1002,14 @@ static UIViewController *FuActivePanel = nil;
             [weakSelf dismiss];
         };
         FuActivePanel = vc;
-        [host presentViewController:vc animated:YES completion:^{
-            FuLog(@"面板已打开");
-        }];
+        @try {
+            [host presentViewController:vc animated:YES completion:^{
+                FuLog(@"面板已打开");
+            }];
+        } @catch (NSException *e) {
+            FuActivePanel = nil;
+            FuLog(@"打开面板异常(%@),已跳过", e.name);
+        }
     });
 }
 

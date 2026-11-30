@@ -356,7 +356,10 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     // 2) 口令还看不到:点红包入口把口令面板调出来(8s 冷却,入口是开/关切换)
     NSDate *now = [NSDate date];
     if (self.lastRedpackEntryTapAt && [now timeIntervalSinceDate:self.lastRedpackEntryTapAt] < 8.0) return;
-    if ([FudaiScan tapFirstViewOfClassNameHint:@"RedPacket"] ||
+    // 40.2.0 实测红包类是 HTSLiveRedpackActivityInfo(小写 p),用完整类名直达入口;
+    // tapFirstViewOfClassNameHint 已改为大小写不敏感,Redpack/RedPacket 都能命中。
+    if ([FudaiScan tapFirstViewOfClassNameHint:@"HTSLiveRedpackActivityInfo"] ||
+        [FudaiScan tapFirstViewOfClassNameHint:@"Redpack"] ||
         [FudaiScan tapFirstMatching:FuRedpackEntryTextKeys()]) {
         self.lastRedpackEntryTapAt = now;
         [self logOnce:@"红包入口已点开,等待口令显示"];

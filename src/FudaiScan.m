@@ -220,50 +220,17 @@ BOOL FuIsOwnChrome(UIView *view) {
 
 #pragma mark - 交互
 
-// 合成触摸(最后兜底):福袋面板是 Lynx/H5 混合容器,既不是 UIControl、
-// accessibilityActivate 也常常不响应,只能伪造 UITouch 走 UIApplication sendEvent。
-// 越狱插件用私有字段没有审核问题,但字段名随版本漂移,所以整体 @try 包住,失败只记日志。
+// 合成触摸兜底已移除(适配 40.2.0 的稳定性改动):
+// 原实现用 KVC 写 UITouch/UIEvent 私有字段(_tapLocation/_phase/_window/_touches 等)
+// 再走 UIApplication sendEvent:。这些字段名和内部布局随 iOS/抖音版本漂移,
+// @try/@catch 只能捕获 NSException,挡不住字段类型不符触发的 EXC_BAD_ACCESS/SIGSEGV;
+// 秒抢模式每 150ms 触发一次、最多 14 连发,会把偶发崩溃放大成高概率必崩。
+// 现在点按只保留两条安全路径:UIControl target-action 与 accessibilityActivate
+// (见 tap:atPoint:),H5/Lynx 面板另有 accessibilityElements 兜底,不再伪造触摸事件。
 static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
-    @try {
-        UIWindow *win = view.window ?: [FudaiScan keyWindow];
-        if (!win) return NO;
-        CGPoint windowPoint = [view convertPoint:point toView:win];
-
-        UITouch *touch = [[UITouch alloc] init];
-        [touch setValue:[NSValue valueWithCGPoint:windowPoint] forKey:@"_tapLocation"];
-        [touch setValue:[NSDate date] forKey:@"_timestamp"];
-        [touch setValue:@(1) forKey:@"_tapCount"];
-        [touch setValue:@(UITouchPhaseBegan) forKey:@"_phase"];
-        [touch setValue:win forKey:@"_window"];
-        [touch setValue:view forKey:@"_view"];
-        [touch setValue:@[] forKey:@"_gestureRecognizers"];
-
-        UIEvent *event = [[UIEvent alloc] init];
-        NSMethodSignature *sig = [event methodSignatureForSelector:@selector(_addTouch:forDelayedDelivery:)];
-        if (sig) {
-            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-            [inv setTarget:event];
-            [inv setSelector:@selector(_addTouch:forDelayedDelivery:)];
-            id touchArg = touch;
-            BOOL noDelivery = NO;
-            [inv setArgument:&touchArg atIndex:2];
-            [inv setArgument:&noDelivery atIndex:3];
-            [inv invoke];
-        } else {
-            [event setValue:[NSSet setWithObject:touch] forKey:@"_touches"];
-        }
-        [[UIApplication sharedApplication] sendEvent:event];
-
-        [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
-        [touch setValue:[NSValue valueWithCGPoint:windowPoint] forKey:@"_tapLocation"];
-        [[UIApplication sharedApplication] sendEvent:event];
-        FuLog(@"已用合成触摸点按 %@ %@", NSStringFromClass([view class]),
-              NSStringFromCGPoint(windowPoint));
-        return YES;
-    } @catch (NSException *e) {
-        FuLog(@"合成触摸失败(%@),放弃", e.name);
-        return NO;
-    }
+    FuLog(@"放弃合成触摸兜底(不安全):%@ %@", NSStringFromClass([view class]),
+          NSStringFromCGPoint(point));
+    return NO;
 }
 
 + (BOOL)tap:(UIView *)view {
@@ -330,6 +297,10 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
         NSArray *elements = view.accessibilityElements;
         if (![elements isKindOfClass:[NSArray class]] || !elements.count) return;
         for (id el in elements) {
+            // accessibilityElements 里的对象不一定是 UIAccessibility 对象,
+            // 直接发 accessibilityLabel/accessibilityFrame 可能抛 unrecognized selector。
+            if (![el respondsToSelector:@selector(accessibilityLabel)] ||
+                ![el respondsToSelector:@selector(accessibilityFrame)]) continue;
             NSString *label = [el accessibilityLabel];
             if (![self matches:label keywords:keywords]) continue;
             CGRect frame = [el accessibilityFrame];
@@ -355,7 +326,9 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     __block UIView *hit = nil;
     [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
         if (hit) { *stop = YES; return; }
-        if ([NSStringFromClass([view class]) rangeOfString:hint].location != NSNotFound) {
+        // 大小写不敏感:40.2.0 实测红包类是 HTSLiveRedpackActivityInfo(小写 p),
+        // 调用方可能写 RedPacket/Redpack,大小写敏感会导致入口永远匹配不到。
+        if ([[NSStringFromClass([view class]) lowercaseString] rangeOfString:[hint lowercaseString]].location != NSNotFound) {
             hit = view;
             *stop = YES;
         }
