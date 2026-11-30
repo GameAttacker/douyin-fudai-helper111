@@ -63,12 +63,14 @@ jobs:
           ls -la out
           sha256sum out/*.deb
           # 依赖信息一起带走,便于装机排查
-          dpkg-deb -I out/*.deb > out/control.txt || ar p out/*.deb control.tar.* > /dev/null 2>&1 || true
+          DEB=$(ls out/*.deb | head -n1)
+          dpkg-deb -I "$DEB" > out/control.txt
 
       - name: Upload deb artifact
         uses: actions/upload-artifact@v4
         with:
           name: fudaihelper-rootless-deb
+          retention-days: 14
           path: out/*
           if-no-files-found: error
 
@@ -76,5 +78,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: out/*.deb
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          draft: false
+          prerelease: false
           generate_release_notes: true
+          files: out/*.deb
