@@ -5,9 +5,10 @@
 # 传统有根方案构建:
 #   make clean package
 #
-# 目标进程:抖音 40.7.0 (com.ss.iphone.ugc.Aweme), 主二进制 AwemeCore.framework
-
-TARGET = iphone:clang:latest:15.0
+# 目标进程:抖音 40.2.0/40.7.0 (com.ss.iphone.ugc.Aweme), 主二进制 AwemeCore.framework
+# 部署目标降到 iOS 14:插件用到的 cornerCurve/SF Symbols/windowScene 均为 iOS 13+ API,
+# 原 15.0 会让 dylib 的 minos=15,在 iOS 14 设备上被 dyld 拒绝加载(表现为插件不生效/闪退)。
+TARGET = iphone:clang:latest:14.0
 ARCHS = arm64 arm64e
 
 INSTALL_TARGET_PROCESSES = Aweme
