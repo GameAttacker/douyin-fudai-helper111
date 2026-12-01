@@ -31,6 +31,22 @@ BOOL FuIsOwnChrome(UIView *view) {
 
 #pragma mark - 文本提取
 
+// 抖音把一堆容器类的类名塞进 accessibilityLabel(Layer/Container/View/Node 等),
+// 这些不是口令也不是可见文案,会污染文本采集与诊断。按后缀 + 无中文判定剔除。
+static BOOL FuIsContainerNoise(NSString *text) {
+    if (text.length < 4 || text.length > 40) return NO;
+    // 含中文的一律保留(口令可能是中文)
+    for (NSInteger i = 0; i < (NSInteger)text.length; i++) {
+        if ([text characterAtIndex:i] > 127) return NO;
+    }
+    NSArray *suffixes = @[@"Layer", @"Container", @"View", @"Node", @"Wrapper", @"View_ctrl",
+                          @"view", @"layer", @"container"];
+    for (NSString *s in suffixes) {
+        if ([text hasSuffix:s]) return YES;
+    }
+    return NO;
+}
+
 @implementation FudaiScan
 
 + (NSString *)textOfView:(UIView *)view {
@@ -213,7 +229,7 @@ BOOL FuIsOwnChrome(UIView *view) {
     NSMutableOrderedSet *set = [NSMutableOrderedSet orderedSet];
     [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
         NSString *text = [self textOfView:view];
-        if (text.length > 0 && text.length < 60) [set addObject:text];
+        if (text.length > 0 && text.length < 60 && !FuIsContainerNoise(text)) [set addObject:text];
         if (limit > 0 && (NSInteger)set.count >= limit) *stop = YES;
     }];
     return [[set array] componentsJoinedByString:@" | "];
@@ -231,12 +247,14 @@ BOOL FuIsOwnChrome(UIView *view) {
         for (id el in elements) {
             if (![el respondsToSelector:@selector(accessibilityLabel)]) continue;
             NSString *label = [el accessibilityLabel];
-            if ([label isKindOfClass:[NSString class]] && label.length > 0 && label.length < 60) {
+            if ([label isKindOfClass:[NSString class]] && label.length > 0 && label.length < 60 &&
+                !FuIsContainerNoise(label)) {
                 [set addObject:label];
             }
             if ([el respondsToSelector:@selector(accessibilityValue)]) {
                 NSString *val = [el accessibilityValue];
-                if ([val isKindOfClass:[NSString class]] && val.length > 0 && val.length < 60) {
+                if ([val isKindOfClass:[NSString class]] && val.length > 0 && val.length < 60 &&
+                    !FuIsContainerNoise(val)) {
                     [set addObject:val];
                 }
             }
@@ -478,54 +496,87 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
 #pragma mark - 口令
 
 + (NSString *)extractCode {
+    return [self extractCodeQuiet:NO];
+}
+
+// 判断一段文本是否像口令:含中文/字母/数字,长度适中,且不是纯界面提示噪音。
+static BOOL FuLooksLikeCodeCandidate(NSString *s) {
+    if (s.length < 2 || s.length > 20) return NO;
+    // 必须含中文、字母或数字之一(排除纯符号/纯空格)
+    BOOL hasUseful = NO;
+    for (NSInteger i = 0; i < (NSInteger)s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c > 127) {
+            hasUseful = YES;
+            break;
+        }
+    }
+    if (!hasUseful) return NO;
+    return YES;
+}
+
++ (NSString *)extractCodeQuiet:(BOOL)quiet {
     // 原生文本 + Lynx/H5 无障碍文本都要抓(福袋口令多在 H5 面板里)
-    NSString *native = [self joinedTextsLimit:220] ?: @"";
-    NSString *a11y = [self accessibilityTextsJoinedLimit:220] ?: @"";
+    // 0.7.12:采集上限 220→400,口令文案常埋在弹幕后面,之前被截断。
+    NSString *native = [self joinedTextsLimit:400] ?: @"";
+    NSString *a11y = [self accessibilityTextsJoinedLimit:400] ?: @"";
     NSString *texts = native.length ? native : a11y;
     if (a11y.length && ![texts isEqualToString:a11y]) {
         texts = [texts stringByAppendingFormat:@" | %@", a11y];
     }
     if (!texts.length) {
-        FuLog(@"口令提取:无可见文本");
+        if (!quiet) FuLog(@"口令提取:无可见文本");
         return nil;
     }
 
-    // 抖音口令文案有多种写法,按优先级依次尝试
+    // 抖音口令文案有多种写法,按优先级依次尝试。
+    // 0.7.12:每条 pattern 用「逐个候选令牌」扫描,而不是只取第一个匹配,
+    // 因为第一个命中常常是噪音词(如「发送即可参与」里的「即可」)。
     NSArray<NSString *> *patterns = @[
-        @"口令[:：]?\\s*([^\\s，,。；;|【】\\[\\]]{2,16})",   // 口令: 8888 / 口令 8888
-        @"评论口令[:：]?\\s*([^\\s，,。；;|【】\\[\\]]{2,16})", // 评论口令 8888
-        @"发送[【\\[]?([^\\s，,。；;|】\\]]{2,16})",          // 发送【8888】
-        @"评论[^\\s]{0,4}[:：]?\\s*([^\\s，,。；;|]{2,16})",   // 评论 8888 参与
+        @"口令[^\\S\\n]*[:：]?[^\\S\\n]*([^\\s，,。；;|【】\\[\\]「」]{2,16})", // 口令: 8888 / 口令 8888
+        @"评论口令[^\\S\\n]*[:：]?[^\\S\\n]*([^\\s，,。；;|【】\\[\\]「」]{2,16})",
+        @"发送[【\\[「]?([^\\s，,。；;|】\\]」]{2,16})",          // 发送【8888】
+        @"评论[^\\s]{0,4}[:：]?[^\\S\\n]*([^\\s，,。；;|]{2,16})", // 评论 8888 参与
+        @"输入[^\\S\\n]*[:：]?[^\\S\\n]*([^\\s，,。；;|]{2,16})",  // 输入口令 8888
+        @"弹幕[^\\S\\n]*[:：]?[^\\S\\n]*([^\\s，,。；;|]{2,16})",  // 弹幕 8888
+        @"([A-Za-z0-9]{4,12})[^\\S\\n]*(?:参与|抽奖|口令|福袋)",   // 8888参与抽奖(码在前)
     ];
     NSArray *noise = @[@"参与", @"领取", @"开奖", @"点击", @"发送", @"评论", @"复制", @"输入",
-                       @"福袋", @"即可", @"抽奖", @"口令", @"评论", @"按钮"];
+                       @"福袋", @"即可", @"抽奖", @"口令", @"按钮", @"弹幕", @"关注", @"直播",
+                       @"开始", @"结束", @"恭喜", @"输入", @"本场", @"房间", @"点赞"];
+
     for (NSString *pattern in patterns) {
         NSError *err = nil;
         NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:pattern
                                                                               options:0 error:&err];
         if (err || !regex) continue;
-        NSTextCheckingResult *match = [regex firstMatchInString:texts options:0
+        NSArray<NSTextCheckingResult *> *matches = [regex matchesInString:texts options:0
                                                           range:NSMakeRange(0, texts.length)];
-        if (!match || match.numberOfRanges < 2) continue;
-        NSString *code = [texts substringWithRange:[match rangeAtIndex:1]];
-        code = [code stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        BOOL bad = NO;
-        for (NSString *b in noise) {
-            if ([code isEqualToString:b] || [code hasPrefix:b]) { bad = YES; break; }
-        }
-        if (bad) continue;
-        for (NSString *suffix in @[@"参与", @"领取", @"即可", @"抽奖"]) {
-            if ([code hasSuffix:suffix] && code.length > suffix.length) {
-                code = [code substringToIndex:code.length - suffix.length];
+        for (NSTextCheckingResult *match in matches) {
+            if (match.numberOfRanges < 2) continue;
+            NSString *code = [texts substringWithRange:[match rangeAtIndex:1]];
+            code = [code stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (!FuLooksLikeCodeCandidate(code)) continue;
+            BOOL bad = NO;
+            for (NSString *b in noise) {
+                if ([code isEqualToString:b] || [code hasPrefix:b]) { bad = YES; break; }
+            }
+            if (bad) continue;
+            for (NSString *suffix in @[@"参与", @"领取", @"即可", @"抽奖", @"评论", @"口令"]) {
+                if ([code hasSuffix:suffix] && code.length > suffix.length) {
+                    code = [code substringToIndex:code.length - suffix.length];
+                }
+            }
+            if (code.length >= 2) {
+                FuLog(@"口令提取:「%@」← 模式 %@", code, pattern);
+                return code;
             }
         }
-        if (code.length >= 2) {
-            FuLog(@"口令提取:「%@」← 模式 %@", code, pattern);
-            return code;
-        }
     }
-    FuLog(@"口令提取:未匹配(文本 %ld 字: %@)", (long)texts.length,
-          [texts substringToIndex:MIN(texts.length, 120)]);
+    if (!quiet) {
+        FuLog(@"口令提取:未匹配(文本 %ld 字: %@)", (long)texts.length,
+              [texts substringToIndex:MIN(texts.length, 200)]);
+    }
     return nil;
 }
 

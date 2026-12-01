@@ -59,6 +59,9 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 从可见文本里抽口令(形如「口令:8888」),抽不到返回 nil
 + (NSString *)extractCode;
 
+/// 静默版:抽不到不打「未匹配」日志(供参与前每拍抓取,避免刷屏)
++ (NSString *)extractCodeQuiet:(BOOL)quiet;
+
 /// 把文字灌进直播间评论输入框并发送(失败返回 NO)
 + (BOOL)injectComment:(NSString *)text;
 

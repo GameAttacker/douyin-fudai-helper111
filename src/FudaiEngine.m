@@ -63,6 +63,10 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 @property (strong, nonatomic) NSDate *lastEntryTapAt;
 @property (strong, nonatomic) NSDate *lastRedpackEntryTapAt;
 @property (copy, nonatomic) NSString *lastSentRedpackCode;
+// 评论口令:必须在点"参与"之前抓(点完面板即切换到已参与态,口令文案消失)。
+// 抓到后缓存,参与成功后再发送。0.7.12 修复此前"参与后才抓"导致永远抓不到的时序 bug。
+@property (copy, nonatomic) NSString *pendingCode;
+@property (strong, nonatomic) NSDate *lastCodeExtractAt;
 @property (assign, nonatomic) NSInteger redpackSentInRoom;
 @property (assign, nonatomic) BOOL fastLaneActive;
 @property (strong, nonatomic) NSDate *lastJoinSuccessAt;
@@ -184,6 +188,8 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     self.roomEnteredAt = [NSDate date];
     self.lastLogSignature = nil;
     self.lastSentRedpackCode = nil;
+    self.pendingCode = nil;
+    self.lastCodeExtractAt = nil;
     self.redpackSentInRoom = 0;
     self.lastJoinSuccessAt = nil;
     self.roomClassChain = [FudaiScan topViewControllerClassChain];
@@ -206,6 +212,8 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     self.joinedInRoom = 0;
     self.roomClassChain = nil;
     self.lastLogSignature = nil;
+    self.pendingCode = nil;
+    self.lastCodeExtractAt = nil;
     [self fireStateChange];
 }
 
@@ -245,6 +253,12 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
         return;
     }
 
+    // 0.7.12:口令必须在点"参与"之前抓。福袋面板上有口令文案时先缓存,
+    // 点完参与按钮面板切到"已参与"态,文案就没了(此前参与后才抓,永远抓不到)。
+    if (cfg.codeCommentAuto && !self.pendingCode.length) {
+        [self captureCodeBeforeJoin];
+    }
+
     if ([FudaiScan tapFirstMatching:FuJoinTextKeys()]) {
         [self didJoinBagSuper:superBag];
         return;
@@ -278,30 +292,49 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     [self fireStateChange];
 
     if (cfg.codeCommentAuto) {
-        NSString *code = [FudaiScan extractCode];
-        // 抓不到动态口令时用用户配置的兜底模板(此前该字段从未被使用)。
+        // 0.7.12:优先用参与前已缓存的口令(面板还开着时抓到的),缓存空再现场抓一次。
+        NSString *code = self.pendingCode;
+        NSString *source = code.length ? @"参与前缓存" : @"参与后补抓";
+        self.pendingCode = nil;
+        if (!code.length) code = [FudaiScan extractCode];
+        // 抓不到动态口令时用用户配置的兜底模板。
         // 默认值"口令"视为未配置,不发送(否则会在公屏刷"口令"垃圾评论)。
         BOOL usedTemplate = NO;
         NSString *tpl = cfg.codeTemplate;
         if (!code.length && tpl.length && ![tpl isEqualToString:@"口令"]) {
             code = tpl;
             usedTemplate = YES;
+            source = @"兜底模板";
             FuLog(@"未抓到动态口令,使用兜底模板「%@」", code);
         }
         if (code.length) {
             NSString *finalCode = code;
+            NSString *src = source;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 if ([FudaiScan injectComment:finalCode]) {
-                    FuLog(@"口令已发送:%@%@", finalCode, usedTemplate ? @"(兜底模板)" : @"");
+                    FuLog(@"口令已发送:%@(%@)%@", finalCode, src, usedTemplate ? @"·兜底" : @"");
                 } else {
-                    FuLog(@"口令发送失败(未找到输入框或发送按钮)");
+                    FuLog(@"口令发送失败:%@(未找到输入框或发送按钮)", finalCode);
                 }
             });
         } else {
             FuLog(@"%@福袋未取到口令文本且无兜底模板,跳过评论注入",
                   superBag ? @"超级" : @"普通");
         }
+    }
+}
+
+// 参与前抓口令并缓存:此时福袋面板完整展开,口令文案还在。静默抓取避免每拍刷屏。
+- (void)captureCodeBeforeJoin {
+    NSDate *now = [NSDate date];
+    // 1s 节流:同一面板每秒最多抓一次,避免 Lynx 无障碍遍历过重。
+    if (self.lastCodeExtractAt && [now timeIntervalSinceDate:self.lastCodeExtractAt] < 1.0) return;
+    self.lastCodeExtractAt = now;
+    NSString *code = [FudaiScan extractCodeQuiet:YES];
+    if (code.length) {
+        self.pendingCode = code;
+        FuLog(@"参与前抓到口令:%@(已缓存,参与后发送)", code);
     }
 }
 
@@ -341,6 +374,10 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     if (superBag && !cfg.superBagAuto) { self.fastLaneActive = NO; return; }
     if (!superBag && !cfg.normalBagAuto) { self.fastLaneActive = NO; return; }
 
+    // 0.7.12:秒抢通道同样要在点参与前抓口令(面板开着时文案完整)
+    if (cfg.codeCommentAuto && !self.pendingCode.length) {
+        [self captureCodeBeforeJoin];
+    }
     if ([FudaiScan tapFirstMatching:FuJoinTextKeys()]) {
         [self didJoinBagSuper:superBag];
         self.fastLaneActive = NO;
