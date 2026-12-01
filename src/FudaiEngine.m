@@ -7,6 +7,26 @@
 #import "FudaiScan.h"
 #import "FudaiUI.h"
 #include <stdlib.h>
+#include <mach-o/dyld.h>
+
+/// 越狱环境判断:扫 dyld 已加载镜像,找到本插件 dylib 的路径。
+/// 路径以 /var/jb 开头 = 无根(rootless),否则 = 有根(rootful)。
+/// 兜底:检查 /var/jb 目录是否存在。
+static NSString *FuJailbreakMode(void) {
+    uint32_t imgCount = _dyld_image_count();
+    for (uint32_t i = 0; i < imgCount; i++) {
+        const char *path = _dyld_get_image_name(i);
+        if (!path) continue;
+        NSString *s = [NSString stringWithUTF8String:path];
+        if ([s rangeOfString:@"FudaiHelper"].location != NSNotFound ||
+            [s rangeOfString:@"Fudai"].location != NSNotFound) {
+            if ([s hasPrefix:@"/var/jb"]) return @"无根(rootless)";
+            return @"有根(rootful)";
+        }
+    }
+    BOOL rootless = [[NSFileManager defaultManager] fileExistsAtPath:@"/var/jb"];
+    return rootless ? @"无根(rootless)" : @"有根(rootful)";
+}
 
 static NSArray<NSString *> *FuBagTextKeys(void) {
     return @[@"超级福袋", @"金福袋", @"福袋"];
@@ -441,8 +461,8 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     [lines addObject:@"===== 抖音福袋助手 诊断 ====="];
     [lines addObject:[NSString stringWithFormat:@"版本: %@ (build %@)", FUDAI_VER, FUDAI_BUILD]];
     NSString *hostVersion = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    [lines addObject:[NSString stringWithFormat:@"目标: 抖音 %@ / com.ss.iphone.ugc.Aweme / relaxin 无根",
-                      hostVersion ?: @"?"]];
+    [lines addObject:[NSString stringWithFormat:@"目标: 抖音 %@ / com.ss.iphone.ugc.Aweme / %@",
+                      hostVersion ?: @"?", FuJailbreakMode()]];
     [lines addObject:[NSString stringWithFormat:@"总开关: %@   模式: %@   心跳: %@",
                       cfg.master ? @"开" : @"关",
                       FuPatrolModeName(cfg.patrolMode),

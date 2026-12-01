@@ -138,7 +138,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
 
 #pragma mark - 面板控制器
 
-@interface FuPanelVC : UIViewController
+@interface FuPanelVC : UIViewController <UIGestureRecognizerDelegate>
 @property (copy, nonatomic) void (^onRequestClose)(void);
 @property (strong, nonatomic) UIView *card;
 @property (strong, nonatomic) UILabel *statusLabel;
@@ -201,8 +201,9 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
         [dim.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [dim.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
     ]];
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(closeTapped)];
-    [dim addGestureRecognizer:tap];
+    // 不再"点击空白处关闭":顶部有悬浮条,点空白易误触。
+    // 改为在卡片顶部 grabber 区域下滑关闭(见 buildCard 的 cardPan)。
+    dim.userInteractionEnabled = NO;
 }
 
 - (void)buildCard {
@@ -234,6 +235,13 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
         [grabber.widthAnchor constraintEqualToConstant:38],
         [grabber.heightAnchor constraintEqualToConstant:4],
     ]];
+
+    // 顶部下滑关闭:在整张卡片挂 pan,由 delegate 限定只有从顶部
+    // (grabber/header 一带,约 70pt)起手才生效,不干扰下方页面滚动与开关点击。
+    UIPanGestureRecognizer *cardPan = [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                                              action:@selector(handleCardPan:)];
+    cardPan.delegate = self;
+    [card addGestureRecognizer:cardPan];
 
     UIView *header = [self buildHeader];
     [card addSubview:header];
@@ -686,6 +694,53 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
         return;
     }
     if (self.onRequestClose) self.onRequestClose();
+}
+
+#pragma mark 顶部下滑关闭
+
+// 只有从卡片顶部区域(grabber/header)起手的下滑才触发关闭手势,
+// 避免在参数/日志页滚动、开关点击时被误判。
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (![gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
+    UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gestureRecognizer;
+    CGPoint p = [pan locationInView:self.card];
+    // 顶部 70pt 内才允许
+    if (p.y > 70) return NO;
+    // 且必须是向下滑(纵向位移为正、大于横向)
+    CGPoint v = [pan velocityInView:self.card];
+    return v.y > 0 && fabs(v.y) > fabs(v.x);
+}
+
+- (void)handleCardPan:(UIPanGestureRecognizer *)pan {
+    CGPoint translation = [pan translationInView:self.card];
+    CGFloat dy = translation.y;
+    if (dy < 0) dy = 0;  // 只允许下滑,上滑不跟手
+
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        // 跟手:整张卡片随下滑位移,带轻微阻尼
+        self.card.transform = CGAffineTransformMakeTranslation(0, dy);
+    } else if (pan.state == UIGestureRecognizerStateEnded ||
+               pan.state == UIGestureRecognizerStateCancelled) {
+        CGPoint velocity = [pan velocityInView:self.card];
+        // 下滑超过卡片高度 1/4 或速度够快 → 关闭;否则回弹
+        CGFloat threshold = CGRectGetHeight(self.card.bounds) * 0.22;
+        BOOL shouldClose = (dy > threshold) || (velocity.y > 700 && dy > 30);
+        if (shouldClose) {
+            self.card.transform = CGAffineTransformIdentity;
+            if (self.editingField) {
+                [self.editingField resignFirstResponder];
+                self.editingField = nil;
+            }
+            if (self.onRequestClose) self.onRequestClose();
+        } else {
+            [UIView animateWithDuration:0.28 delay:0
+                 usingSpringWithDamping:0.85 initialSpringVelocity:0.3
+                                options:UIViewAnimationOptionCurveEaseOut
+                             animations:^{
+                self.card.transform = CGAffineTransformIdentity;
+            } completion:nil];
+        }
+    }
 }
 
 - (void)masterChanged:(BOOL)on {
