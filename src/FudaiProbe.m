@@ -62,6 +62,23 @@ static NSArray<NSString *> *FuVerifiedSeeds(void) {
              @"AWEIMCodeGenLuckyBagPrizeModel"];
 }
 
+/// 固定探测名单:IDA 实测 40.2.0/40.7.0 均存在的类名。
+/// 只对这些名字做 objc_getClass 单点查询(哈希查找,微秒级),
+/// 彻底不调用 objc_getClassList / 遍历进程类表 —— 后者在 iOS14 抖音
+/// 十万级类进程上会卡死(诊断里"类总数:0"即遍历未完成的铁证)。
+static NSArray<NSString *> *FuCandidateNames(void) {
+    return @[@"HTSLiveChestInfo",
+             @"HTSLiveChestOpenedInfo",
+             @"HTSLiveChestOpenedInfo_WinningUser",
+             @"HTSLiveChestTask",
+             @"HTSLiveWaitChestOpenInfo",
+             @"HTSLiveChestCardInfo",
+             @"HTSLiveRedpackActivityInfo",
+             @"HTSLivePreviewPromotionSyncData_LuckyBag",
+             @"AWEIMCodeGenLuckyBagPrizeModel",
+             @"IESLiveLotteryFloatingView"];
+}
+
 #pragma mark - 结果
 
 @implementation FudaiProbeResult
@@ -73,7 +90,7 @@ static NSArray<NSString *> *FuVerifiedSeeds(void) {
 
 - (NSString *)reportText {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    [lines addObject:[NSString stringWithFormat:@"进程 ObjC 类总数: %lu", (unsigned long)self.classTotal]];
+    [lines addObject:[NSString stringWithFormat:@"探测模式:固定名单(%lu 个候选,不遍历类表)", (unsigned long)self.classTotal]];
     [lines addObject:[NSString stringWithFormat:@"福袋族命中: %lu   直播族命中: %lu   评论族命中: %lu",
                       (unsigned long)self.bagHits, (unsigned long)self.liveHits, (unsigned long)self.commentHits]];
     if (self.seedPresent.count) {
@@ -144,57 +161,37 @@ static NSArray<NSString *> *FuVerifiedSeeds(void) {
 }
 
 - (void)run {
-    // 整个扫描跑在自己的 autoreleasepool 里:即使产生临时对象也在函数结束时
-    // 一次性释放,不会堆积到后台线程的无池状态。
+    // 固定名单单点查询:只对十几个已知类名做 objc_getClass(哈希查找),
+    // 全程不遍历进程类表 —— 这是本模块不再卡死的关键。
     @autoreleasepool {
     NSDate *start = [NSDate date];
-    int count = objc_getClassList(NULL, 0);
-    if (count <= 0) {
-        self.result.note = @"探测失败:类表为空";
-        return;
-    }
-    // 异常上限:正常抖音十万级,设 30 万兜底防止畸形类表把内存吃爆。
-    const int kMaxClasses = 300000;
-    int allocCount = count > kMaxClasses ? kMaxClasses : count;
-    Class *classes = (Class *)malloc(sizeof(Class) * (size_t)allocCount);
-    if (!classes) {
-        self.result.note = @"探测失败:内存不足";
-        return;
-    }
-    count = objc_getClassList(classes, allocCount);
-    if (count > allocCount) count = allocCount;
 
     NSMutableArray<NSDictionary *> *bag = [NSMutableArray array];
     NSMutableArray<NSDictionary *> *live = [NSMutableArray array];
     NSMutableArray<NSDictionary *> *comment = [NSMutableArray array];
     NSMutableSet<NSString *> *present = [NSMutableSet set];
 
-    // 纯 C 匹配:只在命中关键词的类上才创建 NSString(命中量通常数十个)。
-    for (int i = 0; i < count; i++) {
-        Class cls = classes[i];
-        if (!cls) continue;
-        const char *name = class_getName(cls);
-        if (!name || !*name) continue;
+    // 只查询固定名单,不再 objc_getClassList 遍历十万类。
+    // 每个名字一次 objc_getClass,命中即记录。耗时微秒级,绝不卡死。
+    for (NSString *className in FuCandidateNames()) {
+        Class cls = objc_getClass(className.UTF8String);
+        if (cls == Nil) continue;
+        [present addObject:className];
 
+        const char *name = className.UTF8String;
         BOOL isBag = FuNameMatchesKeys(name, kFuBagKeys, FU_KEY_COUNT(kFuBagKeys));
         BOOL isLive = FuNameMatchesKeys(name, kFuLiveKeys, FU_KEY_COUNT(kFuLiveKeys));
         BOOL isComment = FuNameMatchesKeys(name, kFuCommentKeys, FU_KEY_COUNT(kFuCommentKeys));
-        if (!isBag && !isLive && !isComment) continue;
 
-        NSString *className = [NSString stringWithUTF8String:name];
-        if (!className.length) continue;
-
-        unsigned int methodCount = 0;
-        Method *methods = class_copyMethodList(cls, &methodCount);
-        if (methods) free(methods);
-
-        NSDictionary *entry = @{@"name": className, @"methods": @(methodCount)};
+        // 方法数对诊断意义不大,且 class_copyMethodList 会取 runtime 锁,
+        // 这里统一记为 0,彻底避开该 API。
+        NSDictionary *entry = @{@"name": className, @"methods": @(0)};
         if (isBag) [bag addObject:entry];
         if (isLive) [live addObject:entry];
         if (isComment) [comment addObject:entry];
-        [present addObject:className];
     }
-    free(classes);
+    // 类总数改用固定名单长度,不再读取进程真实类数(避免触发遍历)。
+    int count = (int)FuCandidateNames().count;
 
     NSArray<NSDictionary *> *(^sorted)(NSArray<NSDictionary *> *) = ^NSArray<NSDictionary *> *(NSArray<NSDictionary *> *list) {
         return [list sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
@@ -231,14 +228,16 @@ static NSArray<NSString *> *FuVerifiedSeeds(void) {
     res.seedPresent = seedPresent;
     res.seedMissing = seedMissing;
     res.stamp = [NSDate date];
-    res.note = [NSString stringWithFormat:@"已探测 %lu 个福袋候选 · %lu 个直播候选",
-                (unsigned long)res.bagHits, (unsigned long)res.liveHits];
+    res.note = [NSString stringWithFormat:@"已探测:福袋 %lu · 直播 %lu · 种子命中 %lu/%lu",
+                (unsigned long)res.bagHits, (unsigned long)res.liveHits,
+                (unsigned long)res.seedPresent.count,
+                (unsigned long)FuVerifiedSeeds().count];
     _result = res;
 
     NSTimeInterval cost = [[NSDate date] timeIntervalSinceDate:start];
-    FuLog(@"类名探测完成: 类 %lu / 福袋 %lu / 直播 %lu / 评论 %lu,耗时 %.0fms",
-          (unsigned long)res.classTotal, (unsigned long)res.bagHits,
-          (unsigned long)res.liveHits, (unsigned long)res.commentHits, cost * 1000.0);
+    FuLog(@"类名探测完成(固定名单):种子命中 %lu/%lu / 耗时 %.0fms",
+          (unsigned long)res.seedPresent.count,
+          (unsigned long)FuVerifiedSeeds().count, cost * 1000.0);
     if (res.seedMissing.count) {
         FuLog(@"版本提示:%lu 个实测种子类缺失,可能不是 40.7.0 或元数据被裁剪",
               (unsigned long)res.seedMissing.count);
