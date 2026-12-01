@@ -815,8 +815,11 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
         for (UIView *v in [self viewsMatching:@[@"说点什么", @"说点什么...", @"聊两句", @"发弹幕"] limit:6]) {
             if ([self tap:v]) { entry = v; break; }
         }
-        if (!entry) entry = [self tapAccessibilityElementMatching:@[@"说点什么", @"聊两句"]];
+        BOOL tappedA11y = NO;
         if (!entry) {
+            tappedA11y = [self tapAccessibilityElementMatching:@[@"说点什么", @"聊两句"]];
+        }
+        if (!entry && !tappedA11y) {
             FuLog(@"评论注入失败:没有可编辑输入框,且未找到「说点什么」入口");
             [self dumpInputDiagnosticsOnce];
             return NO;
