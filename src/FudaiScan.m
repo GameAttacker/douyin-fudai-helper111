@@ -573,14 +573,21 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     @try {
         if ([fv respondsToSelector:@selector(store)]) store = [fv valueForKey:@"store"];
     } @catch (NSException *e) { store = nil; }
-    if (!store) { cached = nil; return nil; }
+    static BOOL diagDumped = NO;
+    if (!store) {
+        if (!diagDumped) { diagDumped = YES; FuLog(@"数据模型诊断:未取到 store(浮动视图存在但 store 属性为空)"); }
+        cached = nil; return nil;
+    }
 
     @try {
         if ([store respondsToSelector:@selector(currentLottery)]) {
             lottery = [store valueForKey:@"currentLottery"];
         }
     } @catch (NSException *e) { lottery = nil; }
-    if (!lottery) { cached = nil; return nil; }
+    if (!lottery) {
+        if (!diagDumped) { diagDumped = YES; FuLog(@"数据模型诊断:store.currentLottery 为空(无进行中抽奖,或字段名不同)"); }
+        cached = nil; return nil;
+    }
 
     // 条件数组字段名探测(不同版本字段名不同)
     NSArray *conds = nil;
@@ -593,7 +600,22 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
             if ([v isKindOfClass:[NSArray class]] && [(NSArray *)v count] > 0) { conds = v; break; }
         } @catch (NSException *e) { }
     }
-    if (!conds.count) { cached = nil; return nil; }
+    if (!conds.count) {
+        if (!diagDumped) {
+            diagDumped = YES;
+            // 一次性 dump 该模型所有 NSString/数组型 ivar 名,定位真实条件字段
+            NSMutableArray *ivNames = [NSMutableArray array];
+            unsigned int cnt = 0;
+            Ivar *ivs = class_copyIvarList([lottery class], &cnt);
+            for (unsigned int i = 0; i < cnt && i < 60; i++) {
+                [ivNames addObject:[NSString stringWithFormat:@"%s", ivar_getName(ivs[i])]];
+            }
+            if (ivs) free(ivs);
+            FuLog(@"数据模型诊断:currentLottery(%@)未见 conditions 数组;ivar 列表: %@",
+                  NSStringFromClass([lottery class]), ivNames);
+        }
+        cached = nil; return nil;
+    }
 
     // 逐条件读 content;type 一并打日志(首次)便于确认「发口令」条件的 type 值
     static BOOL dumpedConds = NO;
@@ -849,38 +871,63 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     }
     if (!target) target = editables.firstObject;
 
+    // 0.7.16:写入文本后不再直接调 delegate/sendActions 发送(不可靠),
+    // 改为合成触摸真实点击发送按钮,并在发送后验证输入框是否清空。
     if ([target isKindOfClass:[UITextField class]]) {
         UITextField *field = (UITextField *)target;
         field.text = text;
         [field sendActionsForControlEvents:UIControlEventEditingChanged];
+    } else {
+        UITextView *textView = (UITextView *)target;
+        textView.text = text;
+        // textViewDidChange: 是可选协议方法,delegate 没实现时直接发消息会 unrecognized selector
+        if ([textView.delegate respondsToSelector:@selector(textViewDidChange:)]) {
+            [textView.delegate textViewDidChange:textView];
+        }
+    }
+    // 验证写入(自定义输入框可能吞掉 text setter)
+    NSString *written = nil;
+    if ([target isKindOfClass:[UITextField class]]) written = ((UITextField *)target).text;
+    else written = ((UITextView *)target).text;
+    if (![written isEqualToString:text]) {
+        FuLog(@"评论注入失败:文本未真正写入输入框");
+        return NO;
+    }
+
+    // 发送:优先合成触摸点「发送」按钮(真实事件链,参与福袋同款已验证有效)
+    BOOL tapped = NO;
+    UIButton *send = [self findSendControl];
+    if (send) tapped = [self tap:send];
+    if (!tapped) {
+        for (UIView *view in [self viewsMatching:@[@"发送"] limit:4]) {
+            if ([self tap:view]) { tapped = YES; break; }
+        }
+    }
+    if (!tapped && [target isKindOfClass:[UITextField class]]) {
+        UITextField *field = (UITextField *)target;
         UIResponder *delegate = (UIResponder *)field.delegate;
         if ([delegate respondsToSelector:@selector(textFieldShouldReturn:)]) {
             [(id<UITextFieldDelegate>)field.delegate textFieldShouldReturn:field];
+            tapped = YES;
+        }
+    }
+    if (!tapped) {
+        FuLog(@"评论注入失败:文本已填但未找到发送按钮");
+        return NO;
+    }
+    // 验证:发送成功后输入框会被清空(runloop 等最多 0.8s)
+    NSDate *start = [NSDate date];
+    while (-[start timeIntervalSinceNow] > -0.8) {
+        [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        NSString *after = nil;
+        if ([target isKindOfClass:[UITextField class]]) after = ((UITextField *)target).text;
+        else after = ((UITextView *)target).text;
+        if (after.length == 0) {
+            FuLog(@"评论已真实发送(输入框已清空)");
             return YES;
         }
-        UIButton *send = [self findSendControl];
-        if (send) {
-            [send sendActionsForControlEvents:UIControlEventTouchUpInside];
-            return YES;
-        }
-        [field sendActionsForControlEvents:UIControlEventEditingDidEndOnExit];
-        return YES;
     }
-
-    UITextView *textView = (UITextView *)target;
-    textView.text = text;
-    // textViewDidChange: 是可选协议方法,delegate 没实现时直接发消息会 unrecognized selector
-    if ([textView.delegate respondsToSelector:@selector(textViewDidChange:)]) {
-        [textView.delegate textViewDidChange:textView];
-    }
-    UIButton *send = [self findSendControl];
-    if (send) {
-        [send sendActionsForControlEvents:UIControlEventTouchUpInside];
-        return YES;
-    }
-    for (UIView *view in [self viewsMatching:@[@"发送"] limit:4]) {
-        if ([self tap:view]) return YES;
-    }
+    FuLog(@"评论发送存疑:输入框文本未清空,可能未真正发出");
     return NO;
 }
 
