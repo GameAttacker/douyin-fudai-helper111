@@ -493,6 +493,27 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     return [self tapAccessibilityElementMatching:keywords];
 }
 
+// 参与按钮专用:先按屏幕坐标过滤掉顶部悬浮条,再点。
+// 0.7.13:顶部悬浮条有「参与人数500+」,裸文本会命中;真正的参与按钮在面板底部。
++ (BOOL)tapJoinButtonMatching:(NSArray<NSString *> *)keywords minYRatio:(CGFloat)minYRatio {
+    UIWindow *win = [self keyWindow];
+    CGFloat H = win ? win.bounds.size.height : 800.0;
+    CGFloat minY = H * minYRatio;
+    NSArray<UIView *> *candidates = [self viewsMatching:keywords limit:15];
+    NSMutableArray<UIView *> *low = [NSMutableArray array];
+    for (UIView *view in candidates) {
+        CGRect f = [view convertRect:view.bounds toView:nil];
+        CGFloat cy = CGRectGetMidY(f);
+        if (cy >= minY) [low addObject:view];
+    }
+    FuLog(@"参与按钮筛选:候选 %lu → 下半屏 %lu (minY=%.0f)",
+          (unsigned long)candidates.count, (unsigned long)low.count, minY);
+    for (UIView *view in [self rankCandidates:low]) {
+        if ([self tap:view]) return YES;
+    }
+    return NO;
+}
+
 #pragma mark - 口令
 
 + (NSString *)extractCode {

@@ -35,8 +35,11 @@ static NSArray<NSString *> *FuSuperBagTextKeys(void) {
     return @[@"超级福袋", @"金福袋"];
 }
 static NSArray<NSString *> *FuJoinTextKeys(void) {
+    // 0.7.13:删掉裸「参与」。顶部悬浮条有「参与人数500+」,裸「参与」会命中它,
+    // 导致误判为参与按钮(y=139 的 UILabel),福袋面板永远打不开、面板里的口令
+    // 文案也永远抓不到(实测 0.7.12 日志)。只保留「动词+参与」的完整短语。
     return @[@"立即参与", @"我要参与", @"去参与", @"立即参加", @"抢福袋", @"参与抽奖",
-             @"马上参与", @"一键参与", @"参与领奖", @"参与",
+             @"马上参与", @"一键参与", @"参与领奖", @"点击参与",
              @"立即抢", @"马上抢", @"一键抢", @"抢购"];
 }
 
@@ -67,6 +70,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 // 抓到后缓存,参与成功后再发送。0.7.12 修复此前"参与后才抓"导致永远抓不到的时序 bug。
 @property (copy, nonatomic) NSString *pendingCode;
 @property (strong, nonatomic) NSDate *lastCodeExtractAt;
+@property (strong, nonatomic) NSDate *lastPanelTextDumpAt;
 @property (assign, nonatomic) NSInteger redpackSentInRoom;
 @property (assign, nonatomic) BOOL fastLaneActive;
 @property (strong, nonatomic) NSDate *lastJoinSuccessAt;
@@ -259,7 +263,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
         [self captureCodeBeforeJoin];
     }
 
-    if ([FudaiScan tapFirstMatching:FuJoinTextKeys()]) {
+    if ([FudaiScan tapJoinButtonMatching:FuJoinTextKeys() minYRatio:0.35]) {
         [self didJoinBagSuper:superBag];
         return;
     }
@@ -335,6 +339,14 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     if (code.length) {
         self.pendingCode = code;
         FuLog(@"参与前抓到口令:%@(已缓存,参与后发送)", code);
+    } else {
+        // 0.7.13:抓不到时每 4s 打一次面板文本快照,确认口令文案到底在不在 UI 树里。
+        // 快照里有口令文案却抽不出 → 调正则;压根没有 → 面板是 Lynx 自绘,
+        // 那时才考虑用 IDA 查 Lynx 数据类(注意:不是查"口令内容"本身)。
+        if (!self.lastPanelTextDumpAt || [now timeIntervalSinceDate:self.lastPanelTextDumpAt] > 4.0) {
+            self.lastPanelTextDumpAt = now;
+            FuLog(@"面板文本快照:%@", [FudaiScan joinedTextsLimit:60]);
+        }
     }
 }
 
@@ -378,7 +390,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     if (cfg.codeCommentAuto && !self.pendingCode.length) {
         [self captureCodeBeforeJoin];
     }
-    if ([FudaiScan tapFirstMatching:FuJoinTextKeys()]) {
+    if ([FudaiScan tapJoinButtonMatching:FuJoinTextKeys() minYRatio:0.35]) {
         [self didJoinBagSuper:superBag];
         self.fastLaneActive = NO;
         return;

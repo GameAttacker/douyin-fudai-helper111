@@ -56,6 +56,10 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 找到并点按第一个匹配关键词的可交互视图
 + (BOOL)tapFirstMatching:(NSArray<NSString *> *)keywords;
 
+/// 参与按钮专用:只点屏幕下半部分的候选(排除顶部悬浮条「参与人数N」)。
+/// minYRatio 为屏幕高度比例(如 0.35 表示只认 y>35% 屏幕高度的按钮)。
++ (BOOL)tapJoinButtonMatching:(NSArray<NSString *> *)keywords minYRatio:(CGFloat)minYRatio;
+
 /// 从可见文本里抽口令(形如「口令:8888」),抽不到返回 nil
 + (NSString *)extractCode;
 
