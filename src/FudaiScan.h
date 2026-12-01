@@ -66,6 +66,10 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 静默版:抽不到不打「未匹配」日志(供参与前每拍抓取,避免刷屏)
 + (NSString *)extractCodeQuiet:(BOOL)quiet;
 
+/// 弹幕口令推断放行开关(默认关;引擎按配置同步。关时只认官方数据模型/面板正则口令)
++ (void)setDanmakuInferAllowed:(BOOL)allowed;
++ (BOOL)danmakuInferAllowed;
+
 /// 从公屏弹幕的高频短语推断口令(评论福袋口令常是主播喊的一句话,
 /// 如「交朋友互互互」,被大量观众重复,并出现在「等N人在说」聚合提示里)。
 + (NSString *)inferCodeFromDanmaku;

@@ -99,6 +99,8 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 - (void)start {
     if (self.running) return;
     self.running = YES;
+    // 弹幕口令推断开关(默认关):关时只认官方数据模型/面板正则口令,不从公屏聊天猜
+    [FudaiScan setDanmakuInferAllowed:[FudaiConfig shared].danmakuInfer];
     [[FudaiConfig shared] refreshDayIfNeeded];
     [[FudaiProbe shared] runAsync];
 
@@ -116,6 +118,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 }
 
 - (void)notifyConfigChanged {
+    [FudaiScan setDanmakuInferAllowed:[FudaiConfig shared].danmakuInfer];
     self.roomEnteredAt = [NSDate date];
     self.lastLogSignature = nil;
     [self fireStateChange];
@@ -363,9 +366,12 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     NSString *code = [FudaiScan extractCodeQuiet:YES];
     if (code.length) {
         self.pendingCode = code;
-        FuLog(@"抓到福袋口令:%@", code);
+        BOOL danmaku = [FudaiScan danmakuInferAllowed];
+        FuLog(@"抓到福袋口令:%@(%@)", code, danmaku ? @"弹幕/面板口令" : @"官方口令");
         // 0.7.14:评论福袋发评论即参与,直接发,不等参与按钮。
-        [self sendCommentCode:code source:@"弹幕/面板口令" usedTemplate:NO];
+        [self sendCommentCode:code
+                       source:(danmaku ? @"弹幕/面板口令" : @"官方口令")
+                 usedTemplate:NO];
     } else {
         // 0.7.13:抓不到时每 4s 打一次面板文本快照,确认口令文案到底在不在 UI 树里。
         if (!self.lastPanelTextDumpAt || [now timeIntervalSinceDate:self.lastPanelTextDumpAt] > 4.0) {
@@ -553,8 +559,8 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     [lines addObject:@"-- 开关 --"];
     [lines addObject:[NSString stringWithFormat:@"超级福袋自动参与:%d 普通福袋自动参与:%d 口令评论:%d",
                       cfg.superBagAuto, cfg.normalBagAuto, cfg.codeCommentAuto]];
-    [lines addObject:[NSString stringWithFormat:@"自动巡逻:%d 中奖横幅:%d 仅检测:%d",
-                      cfg.roomPatrolAuto, cfg.winBanner, cfg.detectOnly]];
+    [lines addObject:[NSString stringWithFormat:@"自动巡逻:%d 中奖横幅:%d 仅检测:%d 弹幕推断:%d",
+                      cfg.roomPatrolAuto, cfg.winBanner, cfg.detectOnly, cfg.danmakuInfer]];
     [lines addObject:@"-- 参数 --"];
     [lines addObject:[NSString stringWithFormat:@"切台判定 %ld~%lds  福袋等待 %lds  单房间上限 %ld  今日上限 %ld  巡逻目标 %ld",
                       (long)cfg.patrolMinSec, (long)cfg.patrolMaxSec, (long)cfg.bagWaitSec,

@@ -49,6 +49,11 @@ static BOOL FuIsContainerNoise(NSString *text) {
 
 @implementation FudaiScan
 
+// 弹幕口令推断是否放行(由引擎按配置开关同步,默认 NO=关)
+static BOOL fuDanmakuInferAllowed = NO;
++ (void)setDanmakuInferAllowed:(BOOL)allowed { fuDanmakuInferAllowed = allowed; }
++ (BOOL)danmakuInferAllowed { return fuDanmakuInferAllowed; }
+
 + (NSString *)textOfView:(UIView *)view {
     if (!view) return nil;
     NSString *text = nil;
@@ -712,9 +717,12 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
             }
         }
     }
-    // 0.7.14:正则都没命中时,改用弹幕高频短语推断(评论福袋口令常是主播喊的一句话)。
-    NSString *inferred = [self inferCodeFromDanmaku];
-    if (inferred.length) return inferred;
+    // 0.7.17:弹幕推断独立开关(默认关)。关:只认官方数据模型/面板正则口令,
+    // 不再从公屏聊天猜短语——热评刷屏(如主播口头禅)会被误当口令发出。
+    if (fuDanmakuInferAllowed) {
+        NSString *inferred = [self inferCodeFromDanmaku];
+        if (inferred.length) return inferred;
+    }
 
     if (!quiet) {
         FuLog(@"口令提取:未匹配(文本 %ld 字: %@)", (long)texts.length,

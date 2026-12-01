@@ -13,6 +13,7 @@ static NSString *const kPatrolMode        = @"patrolMode";
 static NSString *const kSuperBagAuto      = @"superBagAuto";
 static NSString *const kNormalBagAuto     = @"normalBagAuto";
 static NSString *const kCodeCommentAuto   = @"codeCommentAuto";
+static NSString *const kDanmakuInfer      = @"danmakuInfer";
 static NSString *const kRedPacketAuto     = @"redPacketAuto";
 static NSString *const kInstantGrab       = @"instantGrab";
 static NSString *const kRoomPatrolAuto    = @"roomPatrolAuto";
@@ -129,6 +130,7 @@ static NSString *FuTodayKey(void) {
     _superBagAuto = [d boolForKey:kSuperBagAuto];
     _normalBagAuto = [d boolForKey:kNormalBagAuto];
     _codeCommentAuto = [d boolForKey:kCodeCommentAuto];
+    _danmakuInfer = [d boolForKey:kDanmakuInfer]; // 未设置时为 NO,即默认关
     _redPacketAuto = [d boolForKey:kRedPacketAuto];
     _instantGrab = [d boolForKey:kInstantGrab];
     _roomPatrolAuto = [d boolForKey:kRoomPatrolAuto];
@@ -167,6 +169,7 @@ static NSString *FuTodayKey(void) {
     [d setBool:_superBagAuto forKey:kSuperBagAuto];
     [d setBool:_normalBagAuto forKey:kNormalBagAuto];
     [d setBool:_codeCommentAuto forKey:kCodeCommentAuto];
+    [d setBool:_danmakuInfer forKey:kDanmakuInfer];
     [d setBool:_redPacketAuto forKey:kRedPacketAuto];
     [d setBool:_instantGrab forKey:kInstantGrab];
     [d setBool:_roomPatrolAuto forKey:kRoomPatrolAuto];
