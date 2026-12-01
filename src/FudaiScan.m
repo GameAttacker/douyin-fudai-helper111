@@ -529,6 +529,9 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
 // 判断一段文本是否像口令:含中文/字母/数字,长度适中,且不是纯界面提示噪音。
 static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     if (s.length < 2 || s.length > 20) return NO;
+    // 0.7.15:过滤对象替换字符(表情占位符￼)、@提及消息、纯标点
+    if ([s rangeOfString:@"￼"].location != NSNotFound) return NO;
+    if ([s hasPrefix:@"@"]) return NO;
     // 必须含中文、字母或数字之一(排除纯符号/纯空格)
     BOOL hasUseful = NO;
     for (NSInteger i = 0; i < (NSInteger)s.length; i++) {
@@ -542,7 +545,94 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     return YES;
 }
 
+// 0.7.15:从官方数据模型提取口令(IDA 分析结论)。
+// 数据流: IESLiveLotteryFloatingView.store → IESLiveLotteryStore.currentLottery
+//        → conditions/conditionsArray/conditionsDetailArray → condition.content
+// 福袋参与条件模型 HTSLiveLotteryCondition/LotteryCondition 的 content 字段,
+// 在「发口令」类条件(type 标识)里就是官方口令文本。LotteryUserCondition.hasCommand
+// 证明抖音内部把口令叫 command。protobuf 模型无 ObjC 方法,只能 KVC + ivar 校验。
++ (NSString *)extractCodeFromLotteryModel {
+    static NSDate *lastTry = nil;
+    static NSString *cached = nil;
+    NSDate *now = [NSDate date];
+    if (cached && lastTry && [now timeIntervalSinceDate:lastTry] < 3.0) return cached;
+    lastTry = now;
+
+    Class fvCls = objc_getClass("IESLiveLotteryFloatingView");
+    if (!fvCls) { cached = nil; return nil; }
+    UIWindow *win = [self keyWindow];
+    if (!win) { cached = nil; return nil; }
+
+    __block UIView *fv = nil;
+    [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        if ([view isKindOfClass:fvCls]) { fv = view; *stop = YES; }
+    }];
+    if (!fv) { cached = nil; return nil; }
+
+    id store = nil, lottery = nil;
+    @try {
+        if ([fv respondsToSelector:@selector(store)]) store = [fv valueForKey:@"store"];
+    } @catch (NSException *e) { store = nil; }
+    if (!store) { cached = nil; return nil; }
+
+    @try {
+        if ([store respondsToSelector:@selector(currentLottery)]) {
+            lottery = [store valueForKey:@"currentLottery"];
+        }
+    } @catch (NSException *e) { lottery = nil; }
+    if (!lottery) { cached = nil; return nil; }
+
+    // 条件数组字段名探测(不同版本字段名不同)
+    NSArray *conds = nil;
+    for (NSString *key in @[@"conditions", @"conditionsArray", @"conditionsDetailArray"]) {
+        Ivar iv = class_getInstanceVariable([lottery class],
+                                            [[NSString stringWithFormat:@"_%@", key] UTF8String]);
+        if (!iv) continue;
+        @try {
+            id v = [lottery valueForKey:key];
+            if ([v isKindOfClass:[NSArray class]] && [(NSArray *)v count] > 0) { conds = v; break; }
+        } @catch (NSException *e) { }
+    }
+    if (!conds.count) { cached = nil; return nil; }
+
+    // 逐条件读 content;type 一并打日志(首次)便于确认「发口令」条件的 type 值
+    static BOOL dumpedConds = NO;
+    NSMutableArray *candidates = [NSMutableArray array];
+    for (id cond in conds) {
+        if (![cond isKindOfClass:[NSObject class]]) continue;
+        NSString *content = nil;
+        NSNumber *type = nil;
+        Ivar ivC = class_getInstanceVariable([cond class], "_content");
+        if (ivC) {
+            @try { content = [cond valueForKey:@"content"]; } @catch (NSException *e) { }
+        }
+        Ivar ivT = class_getInstanceVariable([cond class], "_type");
+        if (ivT) {
+            @try { type = [cond valueForKey:@"type"]; } @catch (NSException *e) { }
+        }
+        if (!dumpedConds) {
+            FuLog(@"福袋条件: type=%@ content=%@", type, content);
+        }
+        if ([content isKindOfClass:[NSString class]]) {
+            content = [content stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (FuLooksLikeCodeCandidate(content) && content.length >= 2 && content.length <= 20) {
+                [candidates addObject:content];
+            }
+        }
+    }
+    dumpedConds = YES;
+    if (!candidates.count) { cached = nil; return nil; }
+
+    cached = candidates.firstObject;
+    FuLog(@"数据模型口令:「%@」(共 %lu 个条件)", cached, (unsigned long)candidates.count);
+    return cached;
+}
+
 + (NSString *)extractCodeQuiet:(BOOL)quiet {
+    // 0.7.15:优先从官方数据模型取口令(最可靠,不依赖 UI 文本)。
+    NSString *modelCode = [self extractCodeFromLotteryModel];
+    if (modelCode.length) return modelCode;
+
     // 原生文本 + Lynx/H5 无障碍文本都要抓(福袋口令多在 H5 面板里)
     // 0.7.12:采集上限 220→400,口令文案常埋在弹幕后面,之前被截断。
     NSString *native = [self joinedTextsLimit:400] ?: @"";
@@ -619,7 +709,8 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     NSString *texts = [self joinedTextsLimit:400] ?: @"";
     if (!texts.length) return nil;
 
-    NSMutableDictionary<NSString *, NSNumber *> *freq = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *aggFreq = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *chatFreq = [NSMutableDictionary dictionary];
 
     // 来源1:「等N人在说 XXX」聚合提示 —— 权重 3(系统已确认是重复评论)
     NSArray *aggPatterns = @[
@@ -639,8 +730,8 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
             if (r2.location != NSNotFound) phrase = [phrase substringToIndex:r2.location];
             phrase = [phrase stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (phrase.length >= 2 && phrase.length <= 16) {
-                NSInteger old = freq[phrase] ? [freq[phrase] integerValue] : 0;
-                freq[phrase] = @(old + 3);
+                NSInteger old = aggFreq[phrase] ? [aggFreq[phrase] integerValue] : 0;
+                aggFreq[phrase] = @(old + 3);
             }
         }
     }
@@ -658,28 +749,36 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
         if (r2.location != NSNotFound) phrase = [phrase substringToIndex:r2.location];
         phrase = [phrase stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (phrase.length >= 2 && phrase.length <= 16) {
-            NSInteger old = freq[phrase] ? [freq[phrase] integerValue] : 0;
-            freq[phrase] = @(old + 1);
+            NSInteger old = chatFreq[phrase] ? [chatFreq[phrase] integerValue] : 0;
+            chatFreq[phrase] = @(old + 1);
         }
     }
 
     // 噪音:系统提示、礼物动作、通用寒暄,不能当口令
     NSArray *noise = @[@"来了", @"送人气票", @"送出", @"加入了直播间", @"分享了直播", @"点赞了",
                        @"本场点赞", @"关注", @"说点什么", @"荣誉等级", @"互互互互互", @"交朋友交朋友",
-                       @"加粉丝团", @"关注主播", @"感谢", @"收到", @"好的", @"哈哈哈"];
+                       @"加粉丝团", @"关注主播", @"感谢", @"收到", @"好的", @"哈哈哈",
+                       @"欢迎", @"早哇", @"早上好", @"下午好", @"晚上好", @"晚安", @"贴贴",
+                       @"好看", @"漂亮", @"姐姐", @"美女", @"帅哥", @"点关注", @"不迷路",
+                       @"一炮打响", @"热闹", @"捧场", @"支持", @"666", @"加油", @"点赞"];
 
+    // 0.7.15:只有「等N人在说」聚合信号(aggFreq)才可信——普通聊天偶尔重复很常见,
+    // 0.7.14 只靠普通弹幕重复就放行,抓到的全是「@xxx 欢迎呀」「哈哈」这类垃圾。
+    // 聚合提示权重3/次,要求至少一次聚合(>=3);普通弹幕频次只作同分时的次序参考。
     NSString *best = nil;
     NSInteger bestScore = 0;
-    for (NSString *phrase in freq) {
-        NSInteger score = [freq[phrase] integerValue];
-        if (score < 2) continue;                       // 至少重复两次(聚合提示一次=3)
+    for (NSString *phrase in aggFreq) {
+        NSInteger score = [aggFreq[phrase] integerValue];
+        if (score < 3) continue;                       // 至少出现一次聚合提示
         BOOL bad = NO;
         for (NSString *n in noise) {
             if ([phrase rangeOfString:n].location != NSNotFound) { bad = YES; break; }
         }
         if (bad) continue;
         if (!FuLooksLikeCodeCandidate(phrase)) continue;
-        if (score > bestScore) { bestScore = score; best = phrase; }
+        NSInteger chat = chatFreq[phrase] ? [chatFreq[phrase] integerValue] : 0;
+        NSInteger total = score + chat;
+        if (total > bestScore) { bestScore = total; best = phrase; }
     }
     if (best.length) {
         FuLog(@"弹幕口令推断:「%@」(权重 %ld)", best, (long)bestScore);
@@ -710,8 +809,32 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     if (!text.length) return NO;
     NSArray<UIView *> *editables = [self editableViews];
     if (!editables.count) {
-        FuLog(@"评论注入失败:直播间没有可编辑输入框");
-        return NO;
+        // 0.7.15:抖音直播间评论框平时不展开,要先点「说点什么…」入口,
+        // 键盘/输入面板弹出后 UITextView 才出现在视图树里。模拟这个动作。
+        UIView *entry = nil;
+        for (UIView *v in [self viewsMatching:@[@"说点什么", @"说点什么...", @"聊两句", @"发弹幕"] limit:6]) {
+            if ([self tap:v]) { entry = v; break; }
+        }
+        if (!entry) entry = [self tapAccessibilityElementMatching:@[@"说点什么", @"聊两句"]];
+        if (!entry) {
+            FuLog(@"评论注入失败:没有可编辑输入框,且未找到「说点什么」入口");
+            [self dumpInputDiagnosticsOnce];
+            return NO;
+        }
+        FuLog(@"已点评论入口展开输入框,等待输入面板…");
+        // 同步轮询最多 ~1.2s,等输入框出现(避免跨 runloop 状态丢失)
+        for (int i = 0; i < 8 && ![self editableViews].count; i++) {
+            NSDate *start = [NSDate date];
+            while (-[start timeIntervalSinceNow] > -0.15 && ![self editableViews].count) {
+                [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            }
+        }
+        editables = [self editableViews];
+        if (!editables.count) {
+            FuLog(@"评论注入失败:点了入口但输入框仍未出现");
+            [self dumpInputDiagnosticsOnce];
+            return NO;
+        }
     }
     NSArray *preferredKeys = @[@"说点什么", @"评论", @"聊", @"发弹幕"];
     UIView *target = nil;
@@ -756,6 +879,33 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
         if ([self tap:view]) return YES;
     }
     return NO;
+}
+
+// 0.7.15:输入框定位失败时,节流 dump 视图树里疑似输入控件的类名,
+// 用于确认抖音评论框的真实类型(自定义控件时据此扩展 editableViews)。
++ (void)dumpInputDiagnosticsOnce {
+    static NSDate *lastDump = nil;
+    NSDate *now = [NSDate date];
+    if (lastDump && [now timeIntervalSinceDate:lastDump] < 10.0) return;
+    lastDump = now;
+    UIWindow *win = [self keyWindow];
+    if (!win) return;
+    NSMutableSet *names = [NSMutableSet set];
+    [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        NSString *cls = NSStringFromClass([view class]);
+        if ([cls rangeOfString:@"ext" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [cls rangeOfString:@"ield"].location != NSNotFound ||
+            [cls rangeOfString:@"nput"].location != NSNotFound ||
+            [cls rangeOfString:@"omment"].location != NSNotFound ||
+            [cls rangeOfString:@"ompose"].location != NSNotFound) {
+            [names addObject:cls];
+        }
+    }];
+    if (names.count) {
+        FuLog(@"输入框诊断:疑似控件类 %@", [names allObjects]);
+    } else {
+        FuLog(@"输入框诊断:视图树中无 text/field/input/compose 类控件");
+    }
 }
 
 + (UIButton *)findSendControl {
