@@ -221,6 +221,29 @@ BOOL FuIsOwnChrome(UIView *view) {
 #pragma mark - 交互
 
 // 合成触摸兜底已移除(适配 40.2.0 的稳定性改动):
+// 一次性 dump UITouch/UIEvent 的私有字段名。合成触摸一旦放弃就调用,
+// 把当前 iOS 版本的真实字段名打进日志,便于按实际字段适配(无需 IDA,
+// 因为这些字段属于系统 UIKit,不在抖音二进制里)。只打印一次,不刷屏。
+static void FuDumpTouchIVarsOnce(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class classes[] = {[UITouch class], [UIEvent class]};
+        const char *labels[] = {"UITouch", "UIEvent"};
+        for (size_t c = 0; c < 2; c++) {
+            unsigned int n = 0;
+            Ivar *ivars = class_copyIvarList(classes[c], &n);
+            NSMutableArray *names = [NSMutableArray arrayWithCapacity:n];
+            for (unsigned int i = 0; i < n; i++) {
+                const char *nm = ivar_getName(ivars[i]);
+                if (nm) [names addObject:[NSString stringWithUTF8String:nm]];
+            }
+            if (ivars) free(ivars);
+            FuLog(@"%s 私有字段(%u): %@", labels[c], n,
+                  [names componentsJoinedByString:@", "]);
+        }
+    });
+}
+
 // 合成触摸(最后兜底):福袋入口 IESLiveLotteryFloatingView 是 Lynx/H5 容器,
 // 既不是 UIControl、accessibilityActivate 也不响应,只能伪造 UITouch 走 sendEvent:。
 //
@@ -245,12 +268,14 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     else if (class_getInstanceVariable(touchCls, "_locationInWindow")) locKey = "_locationInWindow";
     if (!locKey) {
         FuLog(@"合成触摸跳过:UITouch 无可用坐标字段");
+        FuDumpTouchIVarsOnce();
         return NO;
     }
     const char *need[] = {"_phase", "_window", "_view"};
     for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++) {
         if (!class_getInstanceVariable(touchCls, need[i])) {
             FuLog(@"合成触摸跳过:UITouch 缺少私有字段 %s", need[i]);
+            FuDumpTouchIVarsOnce();
             return NO;
         }
     }
@@ -296,6 +321,7 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
         return YES;
     } @catch (NSException *e) {
         FuLog(@"合成触摸失败(%@),放弃", e.name);
+        FuDumpTouchIVarsOnce();
         return NO;
     }
 }
