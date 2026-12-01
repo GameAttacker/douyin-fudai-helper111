@@ -71,6 +71,10 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 @property (copy, nonatomic) NSString *pendingCode;
 @property (strong, nonatomic) NSDate *lastCodeExtractAt;
 @property (strong, nonatomic) NSDate *lastPanelTextDumpAt;
+// 0.7.14:评论福袋「发评论即参与」,面板参与按钮是 Lynx 自绘(UI 树里候选恒为 0),
+// 不能等点按钮成功才发评论。抓到口令后直接发;同一口令本房间只发一次防刷屏。
+@property (copy, nonatomic) NSString *lastSentCommentCode;
+@property (strong, nonatomic) NSDate *lastCommentSentAt;
 @property (assign, nonatomic) NSInteger redpackSentInRoom;
 @property (assign, nonatomic) BOOL fastLaneActive;
 @property (strong, nonatomic) NSDate *lastJoinSuccessAt;
@@ -181,6 +185,11 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
         return;
     }
 
+    // 0.7.14:评论口令独立于「参与按钮」流程。评论福袋发评论即参与,而面板参与按钮
+    // 是 Lynx 自绘(UI 树候选恒为 0,点不中),所以不能等 stepJoin 点按钮成功才发评论。
+    // 放在这里每拍都抓一次(内部有 1s 抓取节流 + 同口令房间去重 + 8s 发送节流)。
+    if (cfg.codeCommentAuto) [self captureCodeBeforeJoin];
+
     [self stepJoin];
 }
 
@@ -194,6 +203,9 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     self.lastSentRedpackCode = nil;
     self.pendingCode = nil;
     self.lastCodeExtractAt = nil;
+    self.lastPanelTextDumpAt = nil;
+    self.lastSentCommentCode = nil;
+    self.lastCommentSentAt = nil;
     self.redpackSentInRoom = 0;
     self.lastJoinSuccessAt = nil;
     self.roomClassChain = [FudaiScan topViewControllerClassChain];
@@ -218,6 +230,8 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     self.lastLogSignature = nil;
     self.pendingCode = nil;
     self.lastCodeExtractAt = nil;
+    self.lastSentCommentCode = nil;
+    self.lastCommentSentAt = nil;
     [self fireStateChange];
 }
 
@@ -257,11 +271,8 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
         return;
     }
 
-    // 0.7.12:口令必须在点"参与"之前抓。福袋面板上有口令文案时先缓存,
-    // 点完参与按钮面板切到"已参与"态,文案就没了(此前参与后才抓,永远抓不到)。
-    if (cfg.codeCommentAuto && !self.pendingCode.length) {
-        [self captureCodeBeforeJoin];
-    }
+    // 0.7.14:口令抓取已移到 tick 里独立执行(见 tick 的 bagVisible 分支),
+    // 不再依赖参与按钮是否点中;这里只管点参与按钮。
 
     if ([FudaiScan tapJoinButtonMatching:FuJoinTextKeys() minYRatio:0.35]) {
         [self didJoinBagSuper:superBag];
@@ -296,13 +307,11 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     [self fireStateChange];
 
     if (cfg.codeCommentAuto) {
-        // 0.7.12:优先用参与前已缓存的口令(面板还开着时抓到的),缓存空再现场抓一次。
+        // 0.7.14:参与前抓到口令时通常已发过(评论即参与);这里只处理尚未发送的情况。
         NSString *code = self.pendingCode;
-        NSString *source = code.length ? @"参与前缓存" : @"参与后补抓";
+        NSString *source = @"参与前缓存";
         self.pendingCode = nil;
-        if (!code.length) code = [FudaiScan extractCode];
-        // 抓不到动态口令时用用户配置的兜底模板。
-        // 默认值"口令"视为未配置,不发送(否则会在公屏刷"口令"垃圾评论)。
+        if (!code.length) { code = [FudaiScan extractCode]; source = @"参与后补抓"; }
         BOOL usedTemplate = NO;
         NSString *tpl = cfg.codeTemplate;
         if (!code.length && tpl.length && ![tpl isEqualToString:@"口令"]) {
@@ -312,16 +321,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
             FuLog(@"未抓到动态口令,使用兜底模板「%@」", code);
         }
         if (code.length) {
-            NSString *finalCode = code;
-            NSString *src = source;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                if ([FudaiScan injectComment:finalCode]) {
-                    FuLog(@"口令已发送:%@(%@)%@", finalCode, src, usedTemplate ? @"·兜底" : @"");
-                } else {
-                    FuLog(@"口令发送失败:%@(未找到输入框或发送按钮)", finalCode);
-                }
-            });
+            [self sendCommentCode:code source:source usedTemplate:usedTemplate];
         } else {
             FuLog(@"%@福袋未取到口令文本且无兜底模板,跳过评论注入",
                   superBag ? @"超级" : @"普通");
@@ -329,7 +329,32 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     }
 }
 
-// 参与前抓口令并缓存:此时福袋面板完整展开,口令文案还在。静默抓取避免每拍刷屏。
+// 发送评论口令的统一入口(去重 + 节流 + 延迟注入)。
+// 0.7.14:评论福袋「发评论即参与」,这是参与动作本身,不再依赖点中 Lynx 参与按钮。
+- (void)sendCommentCode:(NSString *)code source:(NSString *)source usedTemplate:(BOOL)usedTemplate {
+    if (!code.length) return;
+    // 同一口令本房间只发一次;且两次发送间隔至少 8s,防抖。
+    if ([code isEqualToString:self.lastSentCommentCode]) return;
+    NSDate *now = [NSDate date];
+    if (self.lastCommentSentAt && [now timeIntervalSinceDate:self.lastCommentSentAt] < 8.0) return;
+    self.lastSentCommentCode = code;
+    self.lastCommentSentAt = now;
+    NSString *finalCode = code;
+    NSString *src = source ?: @"口令";
+    BOOL tpl = usedTemplate;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if ([FudaiScan injectComment:finalCode]) {
+            FuLog(@"口令已发送:%@(%@)%@", finalCode, src, tpl ? @"·兜底" : @"");
+        } else {
+            // 发送失败:清掉去重标记,下一拍可重试(否则被标记卡住永不重试)
+            if ([finalCode isEqualToString:self.lastSentCommentCode]) self.lastSentCommentCode = nil;
+            FuLog(@"口令发送失败:%@(未找到输入框或发送按钮)", finalCode);
+        }
+    });
+}
+
+// 参与前抓口令:抓到后【直接发评论】(评论福袋的参与动作),同时缓存供记账用。
 - (void)captureCodeBeforeJoin {
     NSDate *now = [NSDate date];
     // 1s 节流:同一面板每秒最多抓一次,避免 Lynx 无障碍遍历过重。
@@ -338,11 +363,11 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     NSString *code = [FudaiScan extractCodeQuiet:YES];
     if (code.length) {
         self.pendingCode = code;
-        FuLog(@"参与前抓到口令:%@(已缓存,参与后发送)", code);
+        FuLog(@"抓到福袋口令:%@", code);
+        // 0.7.14:评论福袋发评论即参与,直接发,不等参与按钮。
+        [self sendCommentCode:code source:@"弹幕/面板口令" usedTemplate:NO];
     } else {
         // 0.7.13:抓不到时每 4s 打一次面板文本快照,确认口令文案到底在不在 UI 树里。
-        // 快照里有口令文案却抽不出 → 调正则;压根没有 → 面板是 Lynx 自绘,
-        // 那时才考虑用 IDA 查 Lynx 数据类(注意:不是查"口令内容"本身)。
         if (!self.lastPanelTextDumpAt || [now timeIntervalSinceDate:self.lastPanelTextDumpAt] > 4.0) {
             self.lastPanelTextDumpAt = now;
             FuLog(@"面板文本快照:%@", [FudaiScan joinedTextsLimit:60]);
@@ -386,10 +411,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     if (superBag && !cfg.superBagAuto) { self.fastLaneActive = NO; return; }
     if (!superBag && !cfg.normalBagAuto) { self.fastLaneActive = NO; return; }
 
-    // 0.7.12:秒抢通道同样要在点参与前抓口令(面板开着时文案完整)
-    if (cfg.codeCommentAuto && !self.pendingCode.length) {
-        [self captureCodeBeforeJoin];
-    }
+    // 0.7.14:口令抓取已移到 tick 独立执行,秒抢通道只管抢参与按钮。
     if ([FudaiScan tapJoinButtonMatching:FuJoinTextKeys() minYRatio:0.35]) {
         [self didJoinBagSuper:superBag];
         self.fastLaneActive = NO;

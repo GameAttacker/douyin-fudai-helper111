@@ -506,8 +506,14 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
         CGFloat cy = CGRectGetMidY(f);
         if (cy >= minY) [low addObject:view];
     }
-    FuLog(@"参与按钮筛选:候选 %lu → 下半屏 %lu (minY=%.0f)",
-          (unsigned long)candidates.count, (unsigned long)low.count, minY);
+    // 降噪:候选恒为 0(Lynx 自绘)时每拍打印会刷屏几百条,只在计数变化时打一次。
+    static NSInteger lastC = -1, lastL = -1;
+    if ((NSInteger)candidates.count != lastC || (NSInteger)low.count != lastL) {
+        lastC = (NSInteger)candidates.count;
+        lastL = (NSInteger)low.count;
+        FuLog(@"参与按钮筛选:候选 %lu → 下半屏 %lu (minY=%.0f)",
+              (unsigned long)candidates.count, (unsigned long)low.count, minY);
+    }
     for (UIView *view in [self rankCandidates:low]) {
         if ([self tap:view]) return YES;
     }
@@ -594,9 +600,90 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
             }
         }
     }
+    // 0.7.14:正则都没命中时,改用弹幕高频短语推断(评论福袋口令常是主播喊的一句话)。
+    NSString *inferred = [self inferCodeFromDanmaku];
+    if (inferred.length) return inferred;
+
     if (!quiet) {
         FuLog(@"口令提取:未匹配(文本 %ld 字: %@)", (long)texts.length,
               [texts substringToIndex:MIN(texts.length, 200)]);
+    }
+    return nil;
+}
+
+// 0.7.14:评论福袋的口令往往不是「口令:8888」这种格式,而是主播在公屏喊的一句话
+// (如「交朋友，互互互」),观众刷屏参与。抖音会把相同评论聚合显示成
+// 「XXX等N人在说 交朋友，互互互」,这是系统检测到的重复评论,是最强口令信号。
+// 这里统计两类来源的出现次数,取频次最高且通过噪音校验的短语。
++ (NSString *)inferCodeFromDanmaku {
+    NSString *texts = [self joinedTextsLimit:400] ?: @"";
+    if (!texts.length) return nil;
+
+    NSMutableDictionary<NSString *, NSNumber *> *freq = [NSMutableDictionary dictionary];
+
+    // 来源1:「等N人在说 XXX」聚合提示 —— 权重 3(系统已确认是重复评论)
+    NSArray *aggPatterns = @[
+        @"等\\d+人在说\\s*([^|]{2,20})",   // 天马星河等10人在说 交朋友，互互互
+        @"等\\d+人[^|]{0,6}说\\s*([^|]{2,20})",
+    ];
+    for (NSString *pat in aggPatterns) {
+        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:pat options:0 error:nil];
+        for (NSTextCheckingResult *m in [re matchesInString:texts options:0 range:NSMakeRange(0, texts.length)]) {
+            if (m.numberOfRanges < 2) continue;
+            NSString *phrase = [[texts substringWithRange:[m rangeAtIndex:1]]
+                                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            // 截掉尾部的「 荣誉等级N级勋章」「 来了」等 UI 附加文本
+            NSRange r = [phrase rangeOfString:@" 荣誉等级"];
+            if (r.location != NSNotFound) phrase = [phrase substringToIndex:r.location];
+            NSRange r2 = [phrase rangeOfString:@"荣誉等级"];
+            if (r2.location != NSNotFound) phrase = [phrase substringToIndex:r2.location];
+            phrase = [phrase stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (phrase.length >= 2 && phrase.length <= 16) {
+                NSInteger old = freq[phrase] ? [freq[phrase] integerValue] : 0;
+                freq[phrase] = @(old + 3);
+            }
+        }
+    }
+
+    // 来源2:「用户名：评论」单条弹幕 —— 权重 1
+    NSRegularExpression *re2 = [NSRegularExpression regularExpressionWithPattern:
+                                @"[^|：:]{1,16}[：:]\\s*([^|]{2,20})" options:0 error:nil];
+    for (NSTextCheckingResult *m in [re2 matchesInString:texts options:0 range:NSMakeRange(0, texts.length)]) {
+        if (m.numberOfRanges < 2) continue;
+        NSString *phrase = [[texts substringWithRange:[m rangeAtIndex:1]]
+                            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSRange r = [phrase rangeOfString:@" 荣誉等级"];
+        if (r.location != NSNotFound) phrase = [phrase substringToIndex:r.location];
+        NSRange r2 = [phrase rangeOfString:@"荣誉等级"];
+        if (r2.location != NSNotFound) phrase = [phrase substringToIndex:r2.location];
+        phrase = [phrase stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (phrase.length >= 2 && phrase.length <= 16) {
+            NSInteger old = freq[phrase] ? [freq[phrase] integerValue] : 0;
+            freq[phrase] = @(old + 1);
+        }
+    }
+
+    // 噪音:系统提示、礼物动作、通用寒暄,不能当口令
+    NSArray *noise = @[@"来了", @"送人气票", @"送出", @"加入了直播间", @"分享了直播", @"点赞了",
+                       @"本场点赞", @"关注", @"说点什么", @"荣誉等级", @"互互互互互", @"交朋友交朋友",
+                       @"加粉丝团", @"关注主播", @"感谢", @"收到", @"好的", @"哈哈哈"];
+
+    NSString *best = nil;
+    NSInteger bestScore = 0;
+    for (NSString *phrase in freq) {
+        NSInteger score = [freq[phrase] integerValue];
+        if (score < 2) continue;                       // 至少重复两次(聚合提示一次=3)
+        BOOL bad = NO;
+        for (NSString *n in noise) {
+            if ([phrase rangeOfString:n].location != NSNotFound) { bad = YES; break; }
+        }
+        if (bad) continue;
+        if (!FuLooksLikeCodeCandidate(phrase)) continue;
+        if (score > bestScore) { bestScore = score; best = phrase; }
+    }
+    if (best.length) {
+        FuLog(@"弹幕口令推断:「%@」(权重 %ld)", best, (long)bestScore);
+        return best;
     }
     return nil;
 }
