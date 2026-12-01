@@ -726,11 +726,12 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
         CGFloat threshold = CGRectGetHeight(self.card.bounds) * 0.22;
         BOOL shouldClose = (dy > threshold) || (velocity.y > 700 && dy > 30);
         if (shouldClose) {
-            self.card.transform = CGAffineTransformIdentity;
             if (self.editingField) {
                 [self.editingField resignFirstResponder];
                 self.editingField = nil;
             }
+            // 不复位 transform:让卡片停在当前下滑位置,由 dismiss 动画顺接带走。
+            // 若在这里设回 Identity,卡片会瞬间弹回原位(完整展示一瞬)再关闭。
             if (self.onRequestClose) self.onRequestClose();
         } else {
             [UIView animateWithDuration:0.28 delay:0
@@ -1069,14 +1070,21 @@ static UIViewController *FuActivePanel = nil;
 }
 
 - (void)dismiss {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!FuActivePanel) return;
-        UIViewController *vc = FuActivePanel;
-        FuActivePanel = nil;
-        [vc dismissViewControllerAnimated:YES completion:^{
-            FuLog(@"面板已收起");
-        }];
-    });
+    // 从下滑手势关闭时,卡片已跟手下移;这里若再 dispatch_async 到下一轮 runloop,
+    // 中间会空出一帧,看起来像"卡片停住 → 再关"。所有关闭入口都在主线程,
+    // 因此主线程直接同步 dismiss,只有非主线程才派发回主线程。
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self dismiss];
+        });
+        return;
+    }
+    if (!FuActivePanel) return;
+    UIViewController *vc = FuActivePanel;
+    FuActivePanel = nil;
+    [vc dismissViewControllerAnimated:YES completion:^{
+        FuLog(@"面板已收起");
+    }];
 }
 
 - (void)spOpenFromSettings {
