@@ -279,18 +279,28 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 
     if (cfg.codeCommentAuto) {
         NSString *code = [FudaiScan extractCode];
+        // 抓不到动态口令时用用户配置的兜底模板(此前该字段从未被使用)。
+        // 默认值"口令"视为未配置,不发送(否则会在公屏刷"口令"垃圾评论)。
+        BOOL usedTemplate = NO;
+        NSString *tpl = cfg.codeTemplate;
+        if (!code.length && tpl.length && ![tpl isEqualToString:@"口令"]) {
+            code = tpl;
+            usedTemplate = YES;
+            FuLog(@"未抓到动态口令,使用兜底模板「%@」", code);
+        }
         if (code.length) {
             NSString *finalCode = code;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 if ([FudaiScan injectComment:finalCode]) {
-                    FuLog(@"口令已发送:%@", finalCode);
+                    FuLog(@"口令已发送:%@%@", finalCode, usedTemplate ? @"(兜底模板)" : @"");
                 } else {
                     FuLog(@"口令发送失败(未找到输入框或发送按钮)");
                 }
             });
-        } else if (superBag) {
-            FuLog(@"超级福袋未取到口令文本,跳过评论注入");
+        } else {
+            FuLog(@"%@福袋未取到口令文本且无兜底模板,跳过评论注入",
+                  superBag ? @"超级" : @"普通");
         }
     }
 }

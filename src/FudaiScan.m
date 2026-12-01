@@ -26,6 +26,7 @@ BOOL FuIsOwnChrome(UIView *view) {
 + (BOOL)tapAccessibilityElementMatching:(NSArray<NSString *> *)keywords;
 + (BOOL)tapScreenPoint:(CGPoint)screenPoint;
 + (BOOL)tapFirstViewOfClassNameHint:(NSString *)hint;
++ (NSString *)accessibilityTextsJoinedLimit:(NSInteger)limit;
 @end
 
 #pragma mark - 文本提取
@@ -214,6 +215,33 @@ BOOL FuIsOwnChrome(UIView *view) {
         NSString *text = [self textOfView:view];
         if (text.length > 0 && text.length < 60) [set addObject:text];
         if (limit > 0 && (NSInteger)set.count >= limit) *stop = YES;
+    }];
+    return [[set array] componentsJoinedByString:@" | "];
+}
+
+// Lynx/H5 福袋面板的文本不在 UILabel 里,而是挂在 accessibilityElements 上。
+// 这里把这些元素的 label/value 也收集进来,供口令提取使用。
++ (NSString *)accessibilityTextsJoinedLimit:(NSInteger)limit {
+    UIWindow *win = [self keyWindow];
+    if (!win) return @"";
+    NSMutableOrderedSet *set = [NSMutableOrderedSet orderedSet];
+    [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        NSArray *elements = view.accessibilityElements;
+        if (![elements isKindOfClass:[NSArray class]]) return;
+        for (id el in elements) {
+            if (![el respondsToSelector:@selector(accessibilityLabel)]) continue;
+            NSString *label = [el accessibilityLabel];
+            if ([label isKindOfClass:[NSString class]] && label.length > 0 && label.length < 60) {
+                [set addObject:label];
+            }
+            if ([el respondsToSelector:@selector(accessibilityValue)]) {
+                NSString *val = [el accessibilityValue];
+                if ([val isKindOfClass:[NSString class]] && val.length > 0 && val.length < 60) {
+                    [set addObject:val];
+                }
+            }
+            if (limit > 0 && (NSInteger)set.count >= limit) { *stop = YES; return; }
+        }
     }];
     return [[set array] componentsJoinedByString:@" | "];
 }
@@ -450,28 +478,55 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
 #pragma mark - 口令
 
 + (NSString *)extractCode {
-    NSString *texts = [self joinedTextsLimit:220];
-    if (!texts.length) return nil;
-    NSError *err = nil;
-    NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"口令[:：]?\\s*([^\\s，,。；;|]{2,16})"
-                                                                          options:0
-                                                                            error:&err];
-    if (err || !regex) return nil;
-    NSTextCheckingResult *match = [regex firstMatchInString:texts options:0 range:NSMakeRange(0, texts.length)];
-    if (!match || match.numberOfRanges < 2) return nil;
-    NSString *code = [texts substringWithRange:[match rangeAtIndex:1]];
-    code = [code stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSArray *noise = @[@"参与", @"领取", @"开奖", @"点击", @"发送", @"评论", @"复制", @"输入", @"福袋"];
-    for (NSString *bad in noise) {
-        if ([code isEqualToString:bad]) return nil;
+    // 原生文本 + Lynx/H5 无障碍文本都要抓(福袋口令多在 H5 面板里)
+    NSString *native = [self joinedTextsLimit:220] ?: @"";
+    NSString *a11y = [self accessibilityTextsJoinedLimit:220] ?: @"";
+    NSString *texts = native.length ? native : a11y;
+    if (a11y.length && ![texts isEqualToString:a11y]) {
+        texts = [texts stringByAppendingFormat:@" | %@", a11y];
     }
-    // 去掉常见的尾随修饰词
-    for (NSString *suffix in @[@"参与", @"领取", @"即可"]) {
-        if ([code hasSuffix:suffix] && code.length > suffix.length) {
-            code = [code substringToIndex:code.length - suffix.length];
+    if (!texts.length) {
+        FuLog(@"口令提取:无可见文本");
+        return nil;
+    }
+
+    // 抖音口令文案有多种写法,按优先级依次尝试
+    NSArray<NSString *> *patterns = @[
+        @"口令[:：]?\\s*([^\\s，,。；;|【】\\[\\]]{2,16})",   // 口令: 8888 / 口令 8888
+        @"评论口令[:：]?\\s*([^\\s，,。；;|【】\\[\\]]{2,16})", // 评论口令 8888
+        @"发送[【\\[]?([^\\s，,。；;|】\\]]{2,16})",          // 发送【8888】
+        @"评论[^\\s]{0,4}[:：]?\\s*([^\\s，,。；;|]{2,16})",   // 评论 8888 参与
+    ];
+    NSArray *noise = @[@"参与", @"领取", @"开奖", @"点击", @"发送", @"评论", @"复制", @"输入",
+                       @"福袋", @"即可", @"抽奖", @"口令", @"评论", @"按钮"];
+    for (NSString *pattern in patterns) {
+        NSError *err = nil;
+        NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:pattern
+                                                                              options:0 error:&err];
+        if (err || !regex) continue;
+        NSTextCheckingResult *match = [regex firstMatchInString:texts options:0
+                                                          range:NSMakeRange(0, texts.length)];
+        if (!match || match.numberOfRanges < 2) continue;
+        NSString *code = [texts substringWithRange:[match rangeAtIndex:1]];
+        code = [code stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        BOOL bad = NO;
+        for (NSString *b in noise) {
+            if ([code isEqualToString:b] || [code hasPrefix:b]) { bad = YES; break; }
+        }
+        if (bad) continue;
+        for (NSString *suffix in @[@"参与", @"领取", @"即可", @"抽奖"]) {
+            if ([code hasSuffix:suffix] && code.length > suffix.length) {
+                code = [code substringToIndex:code.length - suffix.length];
+            }
+        }
+        if (code.length >= 2) {
+            FuLog(@"口令提取:「%@」← 模式 %@", code, pattern);
+            return code;
         }
     }
-    return code.length >= 2 ? code : nil;
+    FuLog(@"口令提取:未匹配(文本 %ld 字: %@)", (long)texts.length,
+          [texts substringToIndex:MIN(texts.length, 120)]);
+    return nil;
 }
 
 #pragma mark - 评论注入
