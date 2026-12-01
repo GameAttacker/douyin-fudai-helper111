@@ -221,16 +221,83 @@ BOOL FuIsOwnChrome(UIView *view) {
 #pragma mark - 交互
 
 // 合成触摸兜底已移除(适配 40.2.0 的稳定性改动):
-// 原实现用 KVC 写 UITouch/UIEvent 私有字段(_tapLocation/_phase/_window/_touches 等)
-// 再走 UIApplication sendEvent:。这些字段名和内部布局随 iOS/抖音版本漂移,
-// @try/@catch 只能捕获 NSException,挡不住字段类型不符触发的 EXC_BAD_ACCESS/SIGSEGV;
-// 秒抢模式每 150ms 触发一次、最多 14 连发,会把偶发崩溃放大成高概率必崩。
-// 现在点按只保留两条安全路径:UIControl target-action 与 accessibilityActivate
-// (见 tap:atPoint:),H5/Lynx 面板另有 accessibilityElements 兜底,不再伪造触摸事件。
+// 合成触摸(最后兜底):福袋入口 IESLiveLotteryFloatingView 是 Lynx/H5 容器,
+// 既不是 UIControl、accessibilityActivate 也不响应,只能伪造 UITouch 走 sendEvent:。
+//
+// 背景:曾因怀疑它导致闪退而移除,但已确认闪退真凶是 FudaiProbe 探测卡死
+// (0.7.6 修复),与合成触摸无关;移除后实测"福袋可见但没有可点按的参与入口",
+// 福袋一枚都点不进去。故恢复该兜底。
+//
+// 安全加固(降低字段漂移风险):
+//  1) 先用 runtime 校验所需私有 ivar 真实存在,缺字段就放弃,不盲目 KVC 写入;
+//  2) 坐标字段名跨 iOS 版本有差异(13+ 多为 _tapLocation,更早为 _locationInWindow),
+//     按运行时实际存在的名字选用;
+//  3) 写入与 sendEvent: 全部 @try 包住,字段类型不符抛出的 NSException 可捕获;
+//  4) 只有字段齐全时才构造/发送事件,避免残缺 touch 进 sendEvent: 触发 SIGSEGV。
 static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
-    FuLog(@"放弃合成触摸兜底(不安全):%@ %@", NSStringFromClass([view class]),
-          NSStringFromCGPoint(point));
-    return NO;
+    UIWindow *win = view.window ?: [FudaiScan keyWindow];
+    if (!win) return NO;
+    CGPoint windowPoint = [view convertPoint:point toView:win];
+
+    Class touchCls = [UITouch class];
+    const char *locKey = NULL;
+    if (class_getInstanceVariable(touchCls, "_tapLocation")) locKey = "_tapLocation";
+    else if (class_getInstanceVariable(touchCls, "_locationInWindow")) locKey = "_locationInWindow";
+    if (!locKey) {
+        FuLog(@"合成触摸跳过:UITouch 无可用坐标字段");
+        return NO;
+    }
+    const char *need[] = {"_phase", "_window", "_view"};
+    for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++) {
+        if (!class_getInstanceVariable(touchCls, need[i])) {
+            FuLog(@"合成触摸跳过:UITouch 缺少私有字段 %s", need[i]);
+            return NO;
+        }
+    }
+    NSString *locKeyStr = [NSString stringWithUTF8String:locKey];
+
+    @try {
+        UITouch *touch = [[UITouch alloc] init];
+        [touch setValue:[NSValue valueWithCGPoint:windowPoint] forKey:locKeyStr];
+        [touch setValue:[NSDate date] forKey:@"_timestamp"];
+        [touch setValue:@(1) forKey:@"_tapCount"];
+        [touch setValue:@(UITouchPhaseBegan) forKey:@"_phase"];
+        [touch setValue:win forKey:@"_window"];
+        [touch setValue:view forKey:@"_view"];
+        [touch setValue:@[] forKey:@"_gestureRecognizers"];
+
+        UIEvent *event = [[UIEvent alloc] init];
+        NSMethodSignature *sig = [event methodSignatureForSelector:@selector(_addTouch:forDelayedDelivery:)];
+        if (sig) {
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            [inv setTarget:event];
+            [inv setSelector:@selector(_addTouch:forDelayedDelivery:)];
+            id touchArg = touch;
+            BOOL noDelivery = NO;
+            [inv setArgument:&touchArg atIndex:2];
+            [inv setArgument:&noDelivery atIndex:3];
+            [inv invoke];
+        } else {
+            [event setValue:[NSSet setWithObject:touch] forKey:@"_touches"];
+        }
+        [[UIApplication sharedApplication] sendEvent:event];
+
+        [touch setValue:@(UITouchPhaseEnded) forKey:@"_phase"];
+        [touch setValue:[NSValue valueWithCGPoint:windowPoint] forKey:locKeyStr];
+        [[UIApplication sharedApplication] sendEvent:event];
+        // 每秒最多一条,避免 tick 高频触发刷屏
+        static NSTimeInterval lastSynthLog = 0;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - lastSynthLog > 1.0) {
+            FuLog(@"已用合成触摸点按 %@ %@", NSStringFromClass([view class]),
+                  NSStringFromCGPoint(windowPoint));
+            lastSynthLog = now;
+        }
+        return YES;
+    } @catch (NSException *e) {
+        FuLog(@"合成触摸失败(%@),放弃", e.name);
+        return NO;
+    }
 }
 
 + (BOOL)tap:(UIView *)view {
