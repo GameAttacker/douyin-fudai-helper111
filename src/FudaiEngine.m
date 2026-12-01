@@ -355,15 +355,19 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     NSString *finalCode = code;
     NSString *src = source ?: @"口令";
     BOOL tpl = usedTemplate;
+    // 0.7.19:injectComment 改异步(主线程零忙等,防 tick 重入卡死),记账挪进回调
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if ([FudaiScan injectComment:finalCode]) {
-            FuLog(@"口令已发送:%@(%@)%@", finalCode, src, tpl ? @"·兜底" : @"");
-        } else {
-            // 发送失败:清掉去重标记,下一拍可重试(否则被标记卡住永不重试)
-            if ([finalCode isEqualToString:self.lastSentCommentCode]) self.lastSentCommentCode = nil;
-            FuLog(@"口令发送失败:%@(未找到输入框或发送按钮)", finalCode);
-        }
+        [FudaiScan injectComment:finalCode
+                      completion:^(BOOL ok) {
+            if (ok) {
+                FuLog(@"口令已发送:%@(%@)%@", finalCode, src, tpl ? @"·兜底" : @"");
+            } else {
+                // 发送失败:清掉去重标记,下一拍可重试(否则被标记卡住永不重试)
+                if ([finalCode isEqualToString:self.lastSentCommentCode]) self.lastSentCommentCode = nil;
+                FuLog(@"口令发送失败:%@(未找到输入框或发送按钮)", finalCode);
+            }
+        }];
     });
 }
 
@@ -467,17 +471,22 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     if (![FudaiScan hasVisibleViewMatching:FuRedpackTextKeys()]) return;
 
     // 1) 口令已可见:直接评论发送(同房间同口令只发一次)
+    // 0.7.19:injectComment 异步化,成功后再记账(失败/被守卫拒绝则下一拍 tick 重试)
     NSString *code = [FudaiScan extractCode];
     if (code.length >= 2) {
         if ([code isEqualToString:self.lastSentRedpackCode]) return;
-        if ([FudaiScan injectComment:code]) {
-            self.lastSentRedpackCode = code;
+        NSString *rp = code;
+        FudaiConfig *cfgRef = cfg;
+        [FudaiScan injectComment:rp
+                      completion:^(BOOL ok) {
+            if (!ok) return;
+            self.lastSentRedpackCode = rp;
             self.redpackSentInRoom += 1;
-            [cfg bumpRedpack];
+            [cfgRef bumpRedpack];
             FuLog(@"红包口令已发送:%@(今日红包 %ld,本房间第 %ld 次)",
-                  code, (long)cfg.todayRedpack, (long)self.redpackSentInRoom);
+                  rp, (long)cfgRef.todayRedpack, (long)self.redpackSentInRoom);
             [self fireStateChange];
-        }
+        }];
         return;
     }
 

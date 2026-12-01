@@ -857,40 +857,84 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     return result;
 }
 
-+ (BOOL)injectComment:(NSString *)text {
-    if (!text.length) return NO;
-    NSArray<UIView *> *editables = [self editableViews];
-    if (!editables.count) {
-        // 0.7.15:抖音直播间评论框平时不展开,要先点「说点什么…」入口,
-        // 键盘/输入面板弹出后 UITextView 才出现在视图树里。模拟这个动作。
-        UIView *entry = nil;
-        for (UIView *v in [self viewsMatching:@[@"说点什么", @"说点什么...", @"聊两句", @"发弹幕"] limit:6]) {
-            if ([self tap:v]) { entry = v; break; }
-        }
-        BOOL tappedA11y = NO;
-        if (!entry) {
-            tappedA11y = [self tapAccessibilityElementMatching:@[@"说点什么", @"聊两句"]];
-        }
-        if (!entry && !tappedA11y) {
-            FuLog(@"评论注入失败:没有可编辑输入框,且未找到「说点什么」入口");
-            [self dumpInputDiagnosticsOnce];
-            return NO;
-        }
-        FuLog(@"已点评论入口展开输入框,等待输入面板…");
-        // 同步轮询最多 ~1.2s,等输入框出现(避免跨 runloop 状态丢失)
-        for (int i = 0; i < 8 && ![self editableViews].count; i++) {
-            NSDate *start = [NSDate date];
-            while (-[start timeIntervalSinceNow] > -0.15 && ![self editableViews].count) {
-                [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-            }
-        }
-        editables = [self editableViews];
-        if (!editables.count) {
-            FuLog(@"评论注入失败:点了入口但输入框仍未出现");
-            [self dumpInputDiagnosticsOnce];
-            return NO;
-        }
+#pragma mark - 评论注入(0.7.19 全异步:主线程零 runMode 忙等)
+
+// 0.7.18 实测惨案:同步版在主线程 [[NSRunLoop mainRunLoop] runMode:beforeDate:]
+// 忙等(等输入框 8×0.15s + 发送验证 0.8s + 收起复查 0.6s×2,单次最长 ~3.2s)。
+// 引擎 tick 是挂在 Default mode 的 1s NSTimer,runMode 等待期间被重入 → tick 又发
+// 评论 → 再次 runMode 忙等 → 无限递归,主线程永久卡死(用户看到的是:滑动/点击/
+// 悬浮球全部无响应,只有直播画面还在动——渲染线程不归主线程管)。
+// 0.7.19 铁律:评论链路任何等待一律 dispatch_after 轮询,主线程绝不忙等;
+// 另加 busy 重入守卫双保险。
+
+static BOOL sCommentBusy = NO;
+
++ (void)injectComment:(NSString *)text completion:(void (^)(BOOL ok))completion {
+    if (!text.length) { if (completion) completion(NO); return; }
+    if (sCommentBusy) {
+        FuLog(@"评论注入进行中,本次调用跳过(防重入守卫)");
+        if (completion) completion(NO);
+        return;
     }
+    sCommentBusy = YES;
+
+    if ([self editableViews].count) {
+        [self writeAndSendComment:text
+                       completion:^(BOOL ok) {
+                           sCommentBusy = NO;
+                           if (completion) completion(ok);
+                       }];
+        return;
+    }
+
+    // 输入框未展开:点「说点什么」入口,输入面板弹出后 UITextView 才出现。
+    UIView *entry = nil;
+    for (UIView *v in [self viewsMatching:@[@"说点什么", @"说点什么...", @"聊两句", @"发弹幕"] limit:6]) {
+        if ([self tap:v]) { entry = v; break; }
+    }
+    BOOL tappedA11y = NO;
+    if (!entry) {
+        tappedA11y = [self tapAccessibilityElementMatching:@[@"说点什么", @"聊两句"]];
+    }
+    if (!entry && !tappedA11y) {
+        FuLog(@"评论注入失败:没有可编辑输入框,且未找到「说点什么」入口");
+        [self dumpInputDiagnosticsOnce];
+        sCommentBusy = NO;
+        if (completion) completion(NO);
+        return;
+    }
+    FuLog(@"已点评论入口展开输入框,异步等待输入面板…");
+    // 异步轮询(0.15s×8)等输入框出现,每拍之间主线程照常处理事件/tick
+    [self pollEditableRemain:8
+                        then:^{
+                            if (![self editableViews].count) {
+                                FuLog(@"评论注入失败:点了入口但输入框仍未出现");
+                                [self dumpInputDiagnosticsOnce];
+                                sCommentBusy = NO;
+                                if (completion) completion(NO);
+                                return;
+                            }
+                            [self writeAndSendComment:text
+                                           completion:^(BOOL ok) {
+                                               sCommentBusy = NO;
+                                               if (completion) completion(ok);
+                                           }];
+                        }];
+}
+
+// dispatch_after 轮询:输入框出现或拍数用尽时回调(主线程零忙等)
++ (void)pollEditableRemain:(NSInteger)remain then:(void (^)(void))then {
+    if (!then) return;
+    if ([self editableViews].count || remain <= 0) { then(); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self pollEditableRemain:remain - 1 then:then];
+    });
+}
+
+// 输入框已出现:写文本 + 点发送(同步无等待),发送结果异步验证
++ (void)writeAndSendComment:(NSString *)text completion:(void (^)(BOOL ok))completion {
+    NSArray *editables = [self editableViews];
     NSArray *preferredKeys = @[@"说点什么", @"评论", @"聊", @"发弹幕"];
     UIView *target = nil;
     for (UIView *view in editables) {
@@ -901,8 +945,7 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     }
     if (!target) target = editables.firstObject;
 
-    // 0.7.16:写入文本后不再直接调 delegate/sendActions 发送(不可靠),
-    // 改为合成触摸真实点击发送按钮,并在发送后验证输入框是否清空。
+    // 0.7.16:写入文本后用合成触摸真实点「发送」按钮(真实事件链)
     if ([target isKindOfClass:[UITextField class]]) {
         UITextField *field = (UITextField *)target;
         field.text = text;
@@ -921,10 +964,10 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     else written = ((UITextView *)target).text;
     if (![written isEqualToString:text]) {
         FuLog(@"评论注入失败:文本未真正写入输入框");
-        return NO;
+        if (completion) completion(NO);
+        return;
     }
 
-    // 发送:优先合成触摸点「发送」按钮(真实事件链,参与福袋同款已验证有效)
     BOOL tapped = NO;
     UIButton *send = [self findSendControl];
     if (send) tapped = [self tap:send];
@@ -943,49 +986,58 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     }
     if (!tapped) {
         FuLog(@"评论注入失败:文本已填但未找到发送按钮");
-        [self dismissCommentComposerIfNeeded];
-        return NO;
+        [self dismissCommentComposerRemain:2 done:nil];
+        if (completion) completion(NO);
+        return;
     }
-    // 验证:发送成功后输入框会被清空(runloop 等最多 0.8s)
-    NSDate *start = [NSDate date];
-    while (-[start timeIntervalSinceNow] > -0.8) {
-        [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+
+    // 0.7.19:发送验证异步化——0.8s 后查输入框是否清空(发送成功会被清空),
+    // 等待期间主线程照常跑,tick/触摸/渲染互不阻塞。
+    __weak UIView *wTarget = target;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIView *t = wTarget;
         NSString *after = nil;
-        if ([target isKindOfClass:[UITextField class]]) after = ((UITextField *)target).text;
-        else after = ((UITextView *)target).text;
-        if (after.length == 0) {
-            FuLog(@"评论已真实发送(输入框已清空)");
-            [self dismissCommentComposerIfNeeded];
-            return YES;
+        if (t) {
+            if ([t isKindOfClass:[UITextField class]]) after = ((UITextField *)t).text;
+            else if ([t isKindOfClass:[UITextView class]]) after = ((UITextView *)t).text;
         }
-    }
-    FuLog(@"评论发送存疑:输入框文本未清空,可能未真正发出");
-    [self dismissCommentComposerIfNeeded];
-    return NO;
+        BOOL ok = (after.length == 0);
+        if (ok) {
+            FuLog(@"评论已真实发送(输入框已清空)");
+        } else {
+            FuLog(@"评论发送存疑:输入框文本未清空,可能未真正发出");
+        }
+        [self dismissCommentComposerRemain:2 done:nil];
+        if (completion) completion(ok);
+    });
 }
 
-// 0.7.18:评论输入面板若仍展开,自动点「取消」收起。
-// 此前面板开着不关——半透明遮罩+键盘挡住整个直播间,用户什么都点不了,
-// 福袋面板的 Lynx 倒计时也会因页面被遮罩暂停而冻结。
-+ (void)dismissCommentComposerIfNeeded {
-    for (int i = 0; i < 2 && [self editableViews].count; i++) {
-        BOOL closed = NO;
-        for (UIView *v in [self viewsMatching:@[@"取消", @"收起", @"关闭"] limit:6]) {
-            if ([self tap:v]) { closed = YES; break; }
-        }
-        if (!closed) {
-            closed = [self tapAccessibilityElementMatching:@[@"取消", @"收起", @"关闭"]];
-        }
-        if (!closed) break;
-        // runloop 等待收起
-        NSDate *start = [NSDate date];
-        while (-[start timeIntervalSinceNow] > -0.6 && [self editableViews].count) {
-            [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-        }
+// 0.7.19 异步收起评论输入面板:点一次「取消」,0.6s 后复查,仍展开且还有轮次就再点。
+// 每轮之间主线程空闲。关键词去掉「关闭」(此前易误伤弹幕开关等同类文案)。
++ (void)dismissCommentComposerRemain:(NSInteger)remain done:(void (^)(void))done {
+    if (![self editableViews].count) { if (done) done(); return; }
+    BOOL closed = NO;
+    for (UIView *v in [self viewsMatching:@[@"取消", @"收起"] limit:6]) {
+        if ([self tap:v]) { closed = YES; break; }
     }
-    if ([self editableViews].count) {
-        FuLog(@"提示:评论输入面板未能自动收起,请手动点「取消」关闭");
+    if (!closed) closed = [self tapAccessibilityElementMatching:@[@"取消", @"收起"]];
+    if (!closed) {
+        FuLog(@"提示:未找到收起按钮,评论输入面板请手动点「取消」关闭");
+        if (done) done();
+        return;
     }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if ([self editableViews].count && remain > 1) {
+            [self dismissCommentComposerRemain:remain - 1 done:done];
+        } else {
+            if ([self editableViews].count) {
+                FuLog(@"提示:评论输入面板未能自动收起,请手动点「取消」关闭");
+            }
+            if (done) done();
+        }
+    });
 }
 
 // 0.7.15:输入框定位失败时,节流 dump 视图树里疑似输入控件的类名,

@@ -74,8 +74,12 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 如「交朋友互互互」,被大量观众重复,并出现在「等N人在说」聚合提示里)。
 + (NSString *)inferCodeFromDanmaku;
 
-/// 把文字灌进直播间评论输入框并发送(失败返回 NO)
-+ (BOOL)injectComment:(NSString *)text;
+/// 把文字灌进直播间评论输入框并发送(异步;0.7.19 起主线程零阻塞)。
+/// 结果经 completion 回调(主线程),ok=YES 表示输入框已清空、评论真实发出。
+/// 0.7.18 实测:同步版在主线程 runMode 忙等(最长 ~3s),期间 1s tick 被
+/// runloop 重入 → tick 再调注入 → 无限递归,整个 UI 永久卡死(画面能动因为
+/// 渲染线程还活着)。0.7.19 全链路改 dispatch_after 轮询,主线程绝不忙等。
++ (void)injectComment:(NSString *)text completion:(void (^)(BOOL ok))completion;
 
 /// 切到下一个直播(inertia 滚动信息流);失败返回 NO
 + (BOOL)switchToNextRoom;
