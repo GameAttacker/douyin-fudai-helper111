@@ -291,7 +291,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     // 因面板反复重建而冻结。评论福袋发评论即参与,本来就不需要这个面板。
     NSDate *entryNow = [NSDate date];
     if (self.entryTapCount >= 3) {
-        [self logOnce:@"面板参与按钮不可寻,已熔断入口点击(不再开关福袋面板,仅保留口令发送)"];
+        [self logOnce:@"面板参与按钮不可寻,已熔断入口点击(按钮三级兜底查找继续:UI树→无障碍→坐标)"];
         return;
     }
     if (self.lastEntryTapAt && [entryNow timeIntervalSinceDate:self.lastEntryTapAt] < 8.0) return;
@@ -379,13 +379,16 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     self.lastCodeExtractAt = now;
     NSString *code = [FudaiScan extractCodeQuiet:YES];
     if (code.length) {
-        self.pendingCode = code;
-        BOOL danmaku = [FudaiScan danmakuInferAllowed];
-        FuLog(@"抓到福袋口令:%@(%@)", code, danmaku ? @"弹幕/面板口令" : @"官方口令");
-        // 0.7.14:评论福袋发评论即参与,直接发,不等参与按钮。
-        [self sendCommentCode:code
-                       source:(danmaku ? @"弹幕/面板口令" : @"官方口令")
-                 usedTemplate:NO];
+        // 0.7.20:同一口令已发送过就不再打"抓到福袋口令"(此前每 2s 刷屏一条)
+        if (![code isEqualToString:self.lastSentCommentCode]) {
+            self.pendingCode = code;
+            BOOL danmaku = [FudaiScan danmakuInferAllowed];
+            FuLog(@"抓到福袋口令:%@(%@)", code, danmaku ? @"弹幕/面板口令" : @"官方口令");
+            // 0.7.14:评论福袋发评论即参与,直接发,不等参与按钮。
+            [self sendCommentCode:code
+                           source:(danmaku ? @"弹幕/面板口令" : @"官方口令")
+                     usedTemplate:NO];
+        }
     } else {
         // 0.7.18:面板文本快照只在【内容变化】时打(每 4s 比对一次),内容没变不重复刷屏;
         // 每 20s 强制打一条,证明引擎还活着。此前每 4s 无条件重复打,被误认为重复检索。
@@ -475,12 +478,15 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     NSString *code = [FudaiScan extractCode];
     if (code.length >= 2) {
         if ([code isEqualToString:self.lastSentRedpackCode]) return;
+        // 0.7.20:福袋路径已发过同一口令就不再重发(0.7.19 实测同一条评论发了两遍)
+        if ([code isEqualToString:self.lastSentCommentCode]) return;
         NSString *rp = code;
         FudaiConfig *cfgRef = cfg;
         [FudaiScan injectComment:rp
                       completion:^(BOOL ok) {
             if (!ok) return;
             self.lastSentRedpackCode = rp;
+            self.lastSentCommentCode = rp;   // 双路径共享去重
             self.redpackSentInRoom += 1;
             [cfgRef bumpRedpack];
             FuLog(@"红包口令已发送:%@(今日红包 %ld,本房间第 %ld 次)",

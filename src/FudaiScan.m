@@ -24,6 +24,8 @@ BOOL FuIsOwnChrome(UIView *view) {
 + (NSArray<UIView *> *)rankCandidates:(NSArray<UIView *> *)candidates;
 + (NSInteger)scoreOfCandidate:(UIView *)v screenH:(CGFloat)H;
 + (BOOL)tapAccessibilityElementMatching:(NSArray<NSString *> *)keywords;
++ (BOOL)tapA11yElementMatching:(NSArray<NSString *> *)keywords minYRatio:(CGFloat)minYRatio;
++ (BOOL)tapJoinButtonAtPanelBottom;
 + (BOOL)tapScreenPoint:(CGPoint)screenPoint;
 + (BOOL)tapFirstViewOfClassNameHint:(NSString *)hint;
 + (NSString *)accessibilityTextsJoinedLimit:(NSInteger)limit;
@@ -500,6 +502,8 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
 
 // 参与按钮专用:先按屏幕坐标过滤掉顶部悬浮条,再点。
 // 0.7.13:顶部悬浮条有「参与人数500+」,裸文本会命中;真正的参与按钮在面板底部。
+// 0.7.20:0.7.19 实测福袋面板是 Lynx 自绘,UIView 树候选恒 0,按钮永远点不到。
+// 三级查找:UI 树 → 无障碍元素(带下半屏过滤,防悬浮条「参与人数」) → 面板特征坐标兜底。
 + (BOOL)tapJoinButtonMatching:(NSArray<NSString *> *)keywords minYRatio:(CGFloat)minYRatio {
     UIWindow *win = [self keyWindow];
     CGFloat H = win ? win.bounds.size.height : 800.0;
@@ -522,7 +526,83 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     for (UIView *view in [self rankCandidates:low]) {
         if ([self tap:view]) return YES;
     }
-    return NO;
+    // ① 无障碍兜底:Lynx 会把面板文本暴露成 accessibilityElements(label+屏幕frame)
+    if ([self tapA11yElementMatching:keywords minYRatio:minYRatio]) return YES;
+    // ② 面板特征坐标兜底:按钮固定在面板底部(水平居中、距底 ~13%)
+    return [self tapJoinButtonAtPanelBottom];
+}
+
+// 无障碍元素查找(带下半屏过滤):命中即按 accessibilityFrame 中心坐标点按。
+// 与 tapAccessibilityElementMatching 的区别:多了 minYRatio 过滤,
+// 防止顶部悬浮条的「参与人数500+」无障碍元素被当成参与按钮误点。
++ (BOOL)tapA11yElementMatching:(NSArray<NSString *> *)keywords minYRatio:(CGFloat)minYRatio {
+    UIWindow *win = [self keyWindow];
+    if (!win) return NO;
+    CGFloat minY = win.bounds.size.height * minYRatio;
+    __block BOOL done = NO;
+    [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        if (done) { *stop = YES; return; }
+        NSArray *elements = view.accessibilityElements;
+        if (![elements isKindOfClass:[NSArray class]] || !elements.count) return;
+        for (id el in elements) {
+            if (![el respondsToSelector:@selector(accessibilityLabel)] ||
+                ![el respondsToSelector:@selector(accessibilityFrame)]) continue;
+            NSString *label = [el accessibilityLabel] ?: @"";
+            if (![self matches:label keywords:keywords]) continue;
+            CGRect frame = [el accessibilityFrame];
+            if (frame.size.width < 8 || frame.size.height < 8) continue;
+            CGFloat cy = CGRectGetMidY(frame);
+            if (cy < minY) continue;   // 上半屏的(悬浮条/顶部按钮)一律不点
+            static NSDate *lastLog = nil;
+            NSDate *now = [NSDate date];
+            if (!lastLog || [now timeIntervalSinceDate:lastLog] > 5.0) {
+                lastLog = now;
+                FuLog(@"无障碍命中参与按钮「%@」%@", label, NSStringFromCGRect(frame));
+            }
+            if ([self tapScreenPoint:CGPointMake(CGRectGetMidX(frame), cy)]) {
+                done = YES;
+                *stop = YES;
+                return;
+            }
+        }
+    }];
+    return done;
+}
+
+// 坐标兜底(最后手段):福袋面板特征文本的无障碍元素可见时,
+// 「参与福袋」按钮必然在其下方固定位置(半屏弹窗底部:水平居中、距窗口底 ~13%)。
+// 特征不存在绝不盲点,防止误点直播间其他区域。
++ (BOOL)tapJoinButtonAtPanelBottom {
+    UIWindow *win = [self keyWindow];
+    if (!win) return NO;
+    CGFloat H = win.bounds.size.height;
+    __block BOOL featFound = NO;
+    [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        if (featFound) { *stop = YES; return; }
+        NSArray *elements = view.accessibilityElements;
+        if (![elements isKindOfClass:[NSArray class]] || !elements.count) return;
+        for (id el in elements) {
+            if (![el respondsToSelector:@selector(accessibilityLabel)] ||
+                ![el respondsToSelector:@selector(accessibilityFrame)]) continue;
+            NSString *label = [el accessibilityLabel] ?: @"";
+            if (![self matches:label keywords:@[@"参与条件", @"人已参加", @"已参加", @"已达条件"]]) continue;
+            CGRect frame = [el accessibilityFrame];
+            if (frame.size.width < 8 || frame.size.height < 8) continue;
+            if (CGRectGetMidY(frame) < H * 0.35) continue;   // 特征必须在面板区域(下半屏)
+            featFound = YES;
+            *stop = YES;
+            return;
+        }
+    }];
+    if (!featFound) return NO;
+    CGPoint p = CGPointMake(win.bounds.size.width / 2.0, H * 0.87);
+    static NSDate *lastLog = nil;
+    NSDate *now = [NSDate date];
+    if (!lastLog || [now timeIntervalSinceDate:lastLog] > 5.0) {
+        lastLog = now;
+        FuLog(@"坐标兜底:福袋面板特征可见,点按底部按钮位置 %@", NSStringFromCGPoint(p));
+    }
+    return [self tapScreenPoint:p];
 }
 
 #pragma mark - 口令
@@ -666,7 +746,12 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     if (!candidates.count) { cached = nil; return nil; }
 
     cached = candidates.firstObject;
-    FuLog(@"数据模型口令:「%@」(共 %lu 个条件)", cached, (unsigned long)candidates.count);
+    // 0.7.20:只在口令内容变化时打日志(此前每 3s 缓存过期就重打,同一口令刷屏)
+    static NSString *lastLoggedCode = nil;
+    if (![cached isEqualToString:lastLoggedCode]) {
+        lastLoggedCode = cached;
+        FuLog(@"数据模型口令:「%@」(共 %lu 个条件)", cached, (unsigned long)candidates.count);
+    }
     return cached;
 }
 
