@@ -1,8 +1,8 @@
 Package: com.zhipu.fudaihelper
 Name: 抖音福袋助手 (Douyin Fudai Helper)
-Version: 0.7.20
+Version: 0.7.21
 Architecture: iphoneos-arm
-Description: 抖音直播间福袋自动化:超级/普通福袋自动参与、评论口令自动发送、无福袋自动切台巡逻、中奖横幅提醒;悬浮面板管理巡逻模式与参数(适配抖音 40.2.0/40.7.0,诊断自动识别有根/无根,面板顶部顺滑下滑关闭;0.7.20 参与按钮三级兜底:UI树→无障碍元素(下半屏过滤)→面板特征坐标兜底,修复 Lynx 面板按钮点不到导致评论发了却没参与;口令重复日志静默,红包与福袋口令共享去重不再重发)
+Description: 抖音直播间福袋自动化:超级/普通福袋自动参与、评论口令自动发送、无福袋自动切台巡逻、中奖横幅提醒;悬浮面板管理巡逻模式与参数(适配抖音 40.2.0/40.7.0,诊断自动识别有根/无根,面板顶部顺滑下滑关闭;0.7.21 四层兜底基于IDA逆向:④KVC直取lotteryButton精准点入口,⑤hook IESLiveLotteryFragment直调lotteryItemClick官方入口,⑥无障碍遍历升级支持UIAccessibilityContainer协议+嵌套递归专治WebView面板,参与状态userHasOrdered直读诊断)
 Maintainer: liudubin
 Author: liudubin
 Section: Tweaks

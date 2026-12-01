@@ -4,6 +4,7 @@
 
 #import "FudaiScan.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 static const NSInteger kMaxWalkNodes = 8000;
 static const NSInteger kMaxWalkDepth = 60;
@@ -532,6 +533,33 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     return [self tapJoinButtonAtPanelBottom];
 }
 
+// 收集一个无障碍节点的全部子元素。
+// 0.7.21 关键升级:福袋面板是 WebView/H5,WebKit 把 DOM 暴露成嵌套无障碍树——
+// 只看 view.accessibilityElements 数组永远拿不到按钮;必须同时走
+// UIAccessibilityContainer 非正式协议(accessibilityElementCount/ElementAtIndex:)。
+static NSArray *FuA11yChildrenOf(id node) {
+    NSMutableArray *out = [NSMutableArray array];
+    if (![node respondsToSelector:@selector(accessibilityLabel)]) return out;
+    @try {
+        if ([node respondsToSelector:@selector(accessibilityElements)]) {
+            NSArray *arr = [node accessibilityElements];
+            if ([arr isKindOfClass:[NSArray class]]) [out addObjectsFromArray:arr];
+        }
+        // UIAccessibilityContainer 非正式协议(WebKit H5 元素的核心暴露通道)
+        if ([node respondsToSelector:@selector(accessibilityElementCount)] &&
+            [node respondsToSelector:@selector(accessibilityElementAtIndex:)]) {
+            NSInteger n = [(id)node accessibilityElementCount];
+            if (n > 0 && n < 2000) {
+                for (NSInteger i = 0; i < n; i++) {
+                    id child = [(id)node accessibilityElementAtIndex:i];
+                    if (child) [out addObject:child];
+                }
+            }
+        }
+    } @catch (NSException *e) { }
+    return out;
+}
+
 // 无障碍元素查找(带下半屏过滤):命中即按 accessibilityFrame 中心坐标点按。
 // 与 tapAccessibilityElementMatching 的区别:多了 minYRatio 过滤,
 // 防止顶部悬浮条的「参与人数500+」无障碍元素被当成参与按钮误点。
@@ -540,30 +568,39 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     if (!win) return NO;
     CGFloat minY = win.bounds.size.height * minYRatio;
     __block BOOL done = NO;
+    // 深度遍历:根为窗口及其全部子节点,再递归 a11y 子树(0.7.21 支持嵌套容器)
     [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
         if (done) { *stop = YES; return; }
-        NSArray *elements = view.accessibilityElements;
-        if (![elements isKindOfClass:[NSArray class]] || !elements.count) return;
-        for (id el in elements) {
-            if (![el respondsToSelector:@selector(accessibilityLabel)] ||
-                ![el respondsToSelector:@selector(accessibilityFrame)]) continue;
-            NSString *label = [el accessibilityLabel] ?: @"";
-            if (![self matches:label keywords:keywords]) continue;
-            CGRect frame = [el accessibilityFrame];
-            if (frame.size.width < 8 || frame.size.height < 8) continue;
-            CGFloat cy = CGRectGetMidY(frame);
-            if (cy < minY) continue;   // 上半屏的(悬浮条/顶部按钮)一律不点
-            static NSDate *lastLog = nil;
-            NSDate *now = [NSDate date];
-            if (!lastLog || [now timeIntervalSinceDate:lastLog] > 5.0) {
-                lastLog = now;
-                FuLog(@"无障碍命中参与按钮「%@」%@", label, NSStringFromCGRect(frame));
+        NSMutableArray *queue = [NSMutableArray arrayWithObject:view];
+        NSInteger guard = 0;
+        while (queue.count && !done && guard++ < 3000) {
+            id node = queue.firstObject;
+            [queue removeObjectAtIndex:0];
+            if (![node respondsToSelector:@selector(accessibilityLabel)]) continue;
+            NSString *label = [node accessibilityLabel] ?: @"";
+            if ([self matches:label keywords:keywords]) {
+                CGRect frame = CGRectZero;
+                @try {
+                    if ([node respondsToSelector:@selector(accessibilityFrame)]) {
+                        frame = [(id)node accessibilityFrame];
+                    }
+                } @catch (NSException *e) { }
+                if (frame.size.width >= 8 && frame.size.height >= 8 && CGRectGetMidY(frame) >= minY) {
+                    static NSDate *lastLog = nil;
+                    NSDate *now = [NSDate date];
+                    if (!lastLog || [now timeIntervalSinceDate:lastLog] > 5.0) {
+                        lastLog = now;
+                        FuLog(@"无障碍命中参与按钮「%@」%@(节点 %@)", label,
+                              NSStringFromCGRect(frame), NSStringFromClass([node class]));
+                    }
+                    if ([self tapScreenPoint:CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame))]) {
+                        done = YES;
+                        *stop = YES;
+                        return;
+                    }
+                }
             }
-            if ([self tapScreenPoint:CGPointMake(CGRectGetMidX(frame), cy)]) {
-                done = YES;
-                *stop = YES;
-                return;
-            }
+            [queue addObjectsFromArray:FuA11yChildrenOf(node)];
         }
     }];
     return done;
@@ -579,19 +616,27 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     __block BOOL featFound = NO;
     [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
         if (featFound) { *stop = YES; return; }
-        NSArray *elements = view.accessibilityElements;
-        if (![elements isKindOfClass:[NSArray class]] || !elements.count) return;
-        for (id el in elements) {
-            if (![el respondsToSelector:@selector(accessibilityLabel)] ||
-                ![el respondsToSelector:@selector(accessibilityFrame)]) continue;
-            NSString *label = [el accessibilityLabel] ?: @"";
-            if (![self matches:label keywords:@[@"参与条件", @"人已参加", @"已参加", @"已达条件"]]) continue;
-            CGRect frame = [el accessibilityFrame];
-            if (frame.size.width < 8 || frame.size.height < 8) continue;
-            if (CGRectGetMidY(frame) < H * 0.35) continue;   // 特征必须在面板区域(下半屏)
-            featFound = YES;
-            *stop = YES;
-            return;
+        NSMutableArray *queue = [NSMutableArray arrayWithObject:view];
+        NSInteger guard = 0;
+        while (queue.count && !featFound && guard++ < 3000) {
+            id node = queue.firstObject;
+            [queue removeObjectAtIndex:0];
+            if (![node respondsToSelector:@selector(accessibilityLabel)]) continue;
+            NSString *label = [node accessibilityLabel] ?: @"";
+            if ([self matches:label keywords:@[@"参与条件", @"人已参加", @"已参加", @"已达条件", @"参与人数"]]) {
+                CGRect frame = CGRectZero;
+                @try {
+                    if ([node respondsToSelector:@selector(accessibilityFrame)]) {
+                        frame = [(id)node accessibilityFrame];
+                    }
+                } @catch (NSException *e) { }
+                if (frame.size.width >= 8 && frame.size.height >= 8 && CGRectGetMidY(frame) >= H * 0.35) {
+                    featFound = YES;
+                    *stop = YES;
+                    return;
+                }
+            }
+            [queue addObjectsFromArray:FuA11yChildrenOf(node)];
         }
     }];
     if (!featFound) return NO;
@@ -1169,6 +1214,101 @@ static BOOL sCommentBusy = NO;
         }
     }];
     return hit;
+}
+
+#pragma mark - 福袋原生通道(0.7.21)
+
+// 方法⑤数据源:Tweak.x hook IESLiveLotteryFragment 时登记实例。
+// Fragment 是直播间福袋业务组件,持有 store(currentLottery 口令/参与状态)与
+// lotteryItemClick(官方"点福袋"入口)。进新房间会触发新的 componentMount,自然更新。
+static NSMutableArray *sLotteryFragments = nil;
+
++ (void)noteLotteryFragment:(id)fragment {
+    if (!fragment) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sLotteryFragments = [NSMutableArray array]; });
+    @try {
+        if (![fragment isKindOfClass:objc_getClass("IESLiveLotteryFragment")]) return;
+        if (![sLotteryFragments containsObject:fragment]) {
+            [sLotteryFragments insertObject:fragment atIndex:0];   // 最新的排最前
+            if (sLotteryFragments.count > 4) [sLotteryFragments removeLastObject];
+            FuLog(@"已登记福袋Fragment实例(共 %lu 个)", (unsigned long)sLotteryFragments.count);
+        }
+    } @catch (NSException *e) { }
+}
+
++ (id)currentLotteryFragment {
+    // 取第一个还持有 store 的实例
+    for (id f in sLotteryFragments) {
+        @try {
+            if ([f respondsToSelector:@selector(store)] && [f valueForKey:@"store"]) return f;
+        } @catch (NSException *e) { }
+    }
+    return nil;
+}
+
+// 方法④:悬浮球按钮本体。比合成触摸点整个 FloatingView 更精准
+// (FloatingView 自身点按坐标在图标区,lotteryButton 才是可点热区)
++ (UIView *)lotteryFloatingButton {
+    Class fvCls = objc_getClass("IESLiveLotteryFloatingView");
+    if (!fvCls) return nil;
+    UIWindow *win = [self keyWindow];
+    if (!win) return nil;
+    __block UIView *button = nil;
+    [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        if (![view isKindOfClass:fvCls]) return;
+        @try {
+            id btn = [view valueForKey:@"lotteryButton"];
+            if ([btn isKindOfClass:[UIView class]] && ![(UIView *)btn isHidden]) {
+                button = (UIView *)btn;
+                *stop = YES;
+            }
+        } @catch (NSException *e) { }
+    }];
+    return button;
+}
+
+// 方法⑤:直调 Fragment.lotteryItemClick——官方"点福袋"完整入口
+// (逆向:lotteryItemClick → lotteryItemDidClick → p_checkAuthorization... → 打开面板),
+// 比合成触摸猜坐标可靠得多,也不受 Lynx 渲染时序影响。
++ (BOOL)invokeFragmentLotteryItemClick {
+    id fragment = [self currentLotteryFragment];
+    if (!fragment) return NO;
+    SEL sel = NSSelectorFromString(@"lotteryItemClick");
+    if (![fragment respondsToSelector:sel]) return NO;
+    @try {
+        ((void (*)(id, SEL))objc_msgSend)(fragment, sel);
+        FuLog(@"已直调 Fragment.lotteryItemClick 打开福袋面板");
+        return YES;
+    } @catch (NSException *e) {
+        FuLog(@"lotteryItemClick 直调失败:%@", e.name);
+        return NO;
+    }
+}
+
+// 参与状态直读:store.currentLottery.userHasOrdered(YES=已参与过本福袋)
++ (NSNumber *)lotteryUserHasOrdered {
+    id fragment = [self currentLotteryFragment];
+    if (!fragment) return nil;
+    @try {
+        id lottery = [fragment valueForKeyPath:@"store.currentLottery"];
+        if (!lottery) return nil;
+        id ordered = [lottery valueForKey:@"userHasOrdered"];
+        if ([ordered isKindOfClass:[NSNumber class]]) return ordered;
+    } @catch (NSException *e) { }
+    return nil;
+}
+
++ (NSNumber *)lotteryCandidateState {
+    id fragment = [self currentLotteryFragment];
+    if (!fragment) return nil;
+    @try {
+        id lottery = [fragment valueForKeyPath:@"store.currentLottery"];
+        if (!lottery) return nil;
+        id st = [lottery valueForKey:@"candidateState"];
+        if ([st isKindOfClass:[NSNumber class]]) return st;
+    } @catch (NSException *e) { }
+    return nil;
 }
 
 #pragma mark - 切台

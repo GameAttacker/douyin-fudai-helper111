@@ -63,6 +63,23 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 从可见文本里抽口令(形如「口令:8888」),抽不到返回 nil
 + (NSString *)extractCode;
 
+#pragma mark - 福袋原生通道(0.7.21 逆向成果,四层兜底的④⑤级)
+
+/// Tweak.x hook IESLiveLotteryFragment 后登记实例(setLotteryFloatingView:/componentMount 时调用)
++ (void)noteLotteryFragment:(id)fragment;
+
+/// 方法④:KVC 直取 IESLiveLotteryFloatingView.lotteryButton(悬浮球按钮本体,真实 UIView)
++ (UIView *)lotteryFloatingButton;
+
+/// 方法⑤:直调已登记 Fragment 的 lotteryItemClick(官方"点福袋"入口,含埋点+打开面板)
++ (BOOL)invokeFragmentLotteryItemClick;
+
+/// 参与状态直读:fragment.store.currentLottery.userHasOrdered(YES=已参与,nil=未知)
++ (NSNumber *)lotteryUserHasOrdered;
+
+/// 参与状态直读:candidateState 原始值(nil=未知;逆向参考:==3 为候选/已参与态)
++ (NSNumber *)lotteryCandidateState;
+
 /// 静默版:抽不到不打「未匹配」日志(供参与前每拍抓取,避免刷屏)
 + (NSString *)extractCodeQuiet:(BOOL)quiet;
 

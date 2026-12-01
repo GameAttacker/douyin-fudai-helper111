@@ -292,15 +292,34 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     NSDate *entryNow = [NSDate date];
     if (self.entryTapCount >= 3) {
         [self logOnce:@"面板参与按钮不可寻,已熔断入口点击(按钮三级兜底查找继续:UI树→无障碍→坐标)"];
+        // 一次性直读参与状态,确认 userHasOrdered/candidateState 字段语义
+        static BOOL stateLogged = NO;
+        if (!stateLogged) {
+            stateLogged = YES;
+            FuLog(@"参与状态直读:userHasOrdered=%@ candidateState=%@(nil=字段/实例未就绪)",
+                  [FudaiScan lotteryUserHasOrdered], [FudaiScan lotteryCandidateState]);
+        }
         return;
     }
     if (self.lastEntryTapAt && [entryNow timeIntervalSinceDate:self.lastEntryTapAt] < 8.0) return;
-    if ([FudaiScan tapFirstViewOfClassNameHint:@"LotteryFloatingView"] ||
-        [FudaiScan tapFirstMatching:FuBagTextKeys()]) {
+    // 0.7.21 入口三级:④KVC 直取 lotteryButton 精准点按 → ⑤Fragment.lotteryItemClick
+    // 官方入口直调 → 原视觉匹配兜底。前两级来自逆向(IESLiveLotteryFragment/FloatingView),
+    // 不受 Lynx 渲染时序与坐标猜测影响。计熔断数防面板反复重建。
+    BOOL opened = NO;
+    UIView *lotBtn = [FudaiScan lotteryFloatingButton];
+    if (lotBtn) {
+        opened = [FudaiScan tap:lotBtn];
+        if (opened) [self logOnce:@"福袋入口已点开(KVC lotteryButton 直取)"];
+    }
+    if (!opened) opened = [FudaiScan invokeFragmentLotteryItemClick];
+    if (!opened) {
+        opened = [FudaiScan tapFirstViewOfClassNameHint:@"LotteryFloatingView"] ||
+                 [FudaiScan tapFirstMatching:FuBagTextKeys()];
+    }
+    if (opened) {
         self.lastEntryTapAt = entryNow;
         self.entryTapCount += 1;
         self.lastActionAt = now;
-        [self logOnce:@"福袋面板入口已点开"];
         [self startFastLane];   // 秒抢:面板弹出后立即抢参与按钮
     } else {
         [self logOnce:@"福袋可见但没有可点按的参与入口"];

@@ -16,7 +16,27 @@
 #import "FudaiEngine.h"
 #import "FudaiPanel.h"
 #import "FudaiUI.h"
+#import "FudaiScan.h"
 #import <UIKit/UIKit.h>
+
+#pragma mark - 福袋 Fragment 登记(0.7.21 方法⑤数据源)
+
+// IESLiveLotteryFragment 是直播间福袋业务组件:进房间 componentMount 创建,
+// 持有 store(口令/参与状态)与 lotteryItemClick(官方"点福袋"入口)。
+// hook 登记实例后,FudaiScan 可直调其方法/直读其状态,不再依赖 UI 猜测。
+%hook IESLiveLotteryFragment
+
+- (void)componentMount {
+    %orig;
+    [FudaiScan noteLotteryFragment:(id)self];
+}
+
+- (void)setStore:(id)store {
+    %orig;
+    [FudaiScan noteLotteryFragment:(id)self];
+}
+
+%end
 
 #pragma mark - 设置页入口
 
