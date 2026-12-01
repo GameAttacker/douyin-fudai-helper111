@@ -530,7 +530,10 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     // ① 无障碍兜底:Lynx 会把面板文本暴露成 accessibilityElements(label+屏幕frame)
     if ([self tapA11yElementMatching:keywords minYRatio:minYRatio]) return YES;
     // ② 面板特征坐标兜底:按钮固定在面板底部(水平居中、距底 ~13%)
-    return [self tapJoinButtonAtPanelBottom];
+    if ([self tapJoinButtonAtPanelBottom]) return YES;
+    // ③ 全部未命中且面板展开:dump 面板无障碍树,定位 H5 元素真实形态(30s 节流)
+    [self dumpPanelA11yOnce];
+    return NO;
 }
 
 // 收集一个无障碍节点的全部子元素。
@@ -1268,10 +1271,35 @@ static NSMutableArray *sLotteryFragments = nil;
     return button;
 }
 
+// 面板显示状态直读:Fragment.lotteryPannelViewShowing(YES=福袋面板已展开)
++ (BOOL)lotteryPanelShowing {
+    id fragment = [self currentLotteryFragment];
+    if (!fragment) return NO;
+    @try {
+        if ([fragment respondsToSelector:@selector(lotteryPannelViewShowing)]) {
+            id v = [fragment valueForKey:@"lotteryPannelViewShowing"];
+            if ([v isKindOfClass:[NSNumber class]]) return [v boolValue];
+        }
+    } @catch (NSException *e) { }
+    return NO;
+}
+
 // 方法⑤:直调 Fragment.lotteryItemClick——官方"点福袋"完整入口
 // (逆向:lotteryItemClick → lotteryItemDidClick → p_checkAuthorization... → 打开面板),
 // 比合成触摸猜坐标可靠得多,也不受 Lynx 渲染时序影响。
+// 0.7.22 关键修正:lotteryItemClick 是【开/关切换】——面板已开时再调会把面板关掉
+// (0.7.21 实测:3 次直调 = 开→关→开,面板永远关着,参与按钮永远碰不上)。
+// 直调前必须先读 lotteryPannelViewShowing,已开就跳过。
 + (BOOL)invokeFragmentLotteryItemClick {
+    if ([self lotteryPanelShowing]) {
+        static NSDate *lastSkipLog = nil;
+        NSDate *now = [NSDate date];
+        if (!lastSkipLog || [now timeIntervalSinceDate:lastSkipLog] > 5.0) {
+            lastSkipLog = now;
+            FuLog(@"福袋面板已展开,跳过 lotteryItemClick 直调(防开关切换)");
+        }
+        return NO;
+    }
     id fragment = [self currentLotteryFragment];
     if (!fragment) return NO;
     SEL sel = NSSelectorFromString(@"lotteryItemClick");
@@ -1283,6 +1311,46 @@ static NSMutableArray *sLotteryFragments = nil;
     } @catch (NSException *e) {
         FuLog(@"lotteryItemClick 直调失败:%@", e.name);
         return NO;
+    }
+}
+
+// 面板展开时的无障碍树 dump(节流 30s):
+// 0.7.21 实测 a11y 深度遍历从未命中「参与福袋」——H5 元素的真实 label/载体形态未知。
+// dump 前 60 个节点(label+类名),直接看清 WebView 把参与按钮暴露成了什么。
++ (void)dumpPanelA11yOnce {
+    if (![self lotteryPanelShowing]) return;
+    static NSDate *lastDump = nil;
+    NSDate *now = [NSDate date];
+    if (lastDump && [now timeIntervalSinceDate:lastDump] < 30.0) return;
+    lastDump = now;
+    UIWindow *win = [self keyWindow];
+    if (!win) return;
+    NSMutableString *out = [NSMutableString string];
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:win];
+    NSInteger seen = 0;
+    NSInteger labeled = 0;
+    while (queue.count && seen < 3000 && labeled < 60) {
+        id node = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        seen += 1;
+        if (![node respondsToSelector:@selector(accessibilityLabel)]) continue;
+        [queue addObjectsFromArray:FuA11yChildrenOf(node)];
+        NSString *label = [node accessibilityLabel];
+        if (!label.length) continue;
+        labeled += 1;
+        CGRect frame = CGRectZero;
+        @try {
+            if ([node respondsToSelector:@selector(accessibilityFrame)]) {
+                frame = [(id)node accessibilityFrame];
+            }
+        } @catch (NSException *e) { }
+        [out appendFormat:@"「%@」%@ %@\n", label,
+              NSStringFromClass([node class]), NSStringFromCGRect(frame)];
+    }
+    if (labeled) {
+        FuLog(@"面板无障碍树dump(%ld个带标签节点):\n%@", (long)labeled, out);
+    } else {
+        FuLog(@"面板无障碍树dump:遍历 %ld 节点无一有 label(H5 自绘/未暴露)", (long)seen);
     }
 }
 

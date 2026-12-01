@@ -265,6 +265,12 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     if (self.lastJoinSuccessAt && [now timeIntervalSinceDate:self.lastJoinSuccessAt] < 8.0) {
         return;
     }
+    // 0.7.22:数据模型直读——本福袋已参与就不再点(userHasOrdered=YES)
+    NSNumber *ordered = [FudaiScan lotteryUserHasOrdered];
+    if (ordered.boolValue) {
+        [self logOnce:@"数据模型直读:本福袋已参与(userHasOrdered=1),跳过参与点击"];
+        return;
+    }
 
     BOOL superBag = [FudaiScan hasVisibleViewMatching:FuSuperBagTextKeys()];
     if (superBag && !cfg.superBagAuto) {

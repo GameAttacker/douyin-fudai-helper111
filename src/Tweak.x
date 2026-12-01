@@ -38,6 +38,26 @@
 
 %end
 
+// 参与 JSB 观察钩子:福袋面板(WebView)里「参与福袋」按钮的 native 落点。
+// 手动参与一次福袋时,日志会打出真实的 type/lotteryId 值——
+// 拿到 type 语义后,插件即可构造 ParamModel 直调,彻底绕开 UI。
+%hook IESLiveLotteryActionMethodImpl
+
+- (void)callWithParamModel:(id)param completionHandler:(id)handler {
+    @try {
+        id type = [param valueForKey:@"type"];
+        id lid = [param valueForKey:@"lotteryId"];
+        id refresh = [param valueForKey:@"refreshEnable"];
+        FuLog(@"[JSB观察] LotteryAction type=%@ lotteryId=%@ refresh=%@(手动参与时记下 type 值)",
+              type, lid, refresh);
+    } @catch (NSException *e) {
+        FuLog(@"[JSB观察] 参数读取失败:%@", e.name);
+    }
+    %orig;
+}
+
+%end
+
 #pragma mark - 设置页入口
 
 static const NSInteger kFudaiEntryTag = 209528;
