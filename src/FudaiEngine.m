@@ -64,6 +64,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 @property (strong, nonatomic) NSDate *roomEnteredAt;
 @property (strong, nonatomic) NSDate *lastActionAt;
 @property (strong, nonatomic) NSDate *lastEntryTapAt;
+@property (assign, nonatomic) NSInteger entryTapCount;   // 本房间入口点按次数(熔断计数)
 @property (strong, nonatomic) NSDate *lastRedpackEntryTapAt;
 @property (copy, nonatomic) NSString *lastSentRedpackCode;
 // 评论口令:必须在点"参与"之前抓(点完面板即切换到已参与态,口令文案消失)。
@@ -207,6 +208,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     self.pendingCode = nil;
     self.lastCodeExtractAt = nil;
     self.lastPanelTextDumpAt = nil;
+    self.entryTapCount = 0;
     self.lastSentCommentCode = nil;
     self.lastCommentSentAt = nil;
     self.redpackSentInRoom = 0;
@@ -284,11 +286,19 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 
     // 还没弹出参与按钮:点福袋入口把面板调出来,下一拍再找按钮
     // 8s 冷却:福袋入口是开/关切换,每秒连点会把刚打开的面板又关上,永远到不了参与按钮
+    // 0.7.18 熔断:连续点 3 次入口仍找不到参与按钮(面板是 Lynx 自绘,UI 树里没有按钮),
+    // 停止再点入口——继续点只会反复开关面板:半透明遮罩挡住整个直播间,福袋倒计时也会
+    // 因面板反复重建而冻结。评论福袋发评论即参与,本来就不需要这个面板。
     NSDate *entryNow = [NSDate date];
+    if (self.entryTapCount >= 3) {
+        [self logOnce:@"面板参与按钮不可寻,已熔断入口点击(不再开关福袋面板,仅保留口令发送)"];
+        return;
+    }
     if (self.lastEntryTapAt && [entryNow timeIntervalSinceDate:self.lastEntryTapAt] < 8.0) return;
     if ([FudaiScan tapFirstViewOfClassNameHint:@"LotteryFloatingView"] ||
         [FudaiScan tapFirstMatching:FuBagTextKeys()]) {
         self.lastEntryTapAt = entryNow;
+        self.entryTapCount += 1;
         self.lastActionAt = now;
         [self logOnce:@"福袋面板入口已点开"];
         [self startFastLane];   // 秒抢:面板弹出后立即抢参与按钮
@@ -373,10 +383,21 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
                        source:(danmaku ? @"弹幕/面板口令" : @"官方口令")
                  usedTemplate:NO];
     } else {
-        // 0.7.13:抓不到时每 4s 打一次面板文本快照,确认口令文案到底在不在 UI 树里。
-        if (!self.lastPanelTextDumpAt || [now timeIntervalSinceDate:self.lastPanelTextDumpAt] > 4.0) {
-            self.lastPanelTextDumpAt = now;
-            FuLog(@"面板文本快照:%@", [FudaiScan joinedTextsLimit:60]);
+        // 0.7.18:面板文本快照只在【内容变化】时打(每 4s 比对一次),内容没变不重复刷屏;
+        // 每 20s 强制打一条,证明引擎还活着。此前每 4s 无条件重复打,被误认为重复检索。
+        static NSDate *lastCheck = nil;
+        static NSDate *lastLog = nil;
+        static NSString *lastSig = nil;
+        static NSInteger dumpCount = 0;
+        if (lastCheck && [now timeIntervalSinceDate:lastCheck] < 4.0) return;
+        lastCheck = now;
+        NSString *sig = [FudaiScan joinedTextsLimit:40];
+        BOOL force = !lastLog || [now timeIntervalSinceDate:lastLog] > 20.0;
+        if (force || !lastSig || ![sig isEqualToString:lastSig]) {
+            lastLog = now;
+            lastSig = sig;
+            dumpCount += 1;
+            FuLog(@"面板文本快照(#%ld):%@", (long)dumpCount, sig);
         }
     }
 }

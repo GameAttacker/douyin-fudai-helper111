@@ -594,49 +594,64 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
         cached = nil; return nil;
     }
 
-    // 条件数组字段名探测(不同版本字段名不同)
+    // 条件数组字段名探测(0.7.18:不再要求 _conditions ivar 存在——protobuf 模型
+    // 字段存在继承的 _storage 里,class_copyIvarList 只能看到 _storage 甚至为空,
+    // 所以直接对宽候选键做 valueForKey: 探测,异常即跳过)
     NSArray *conds = nil;
-    for (NSString *key in @[@"conditions", @"conditionsArray", @"conditionsDetailArray"]) {
-        Ivar iv = class_getInstanceVariable([lottery class],
-                                            [[NSString stringWithFormat:@"_%@", key] UTF8String]);
-        if (!iv) continue;
+    NSString *hitKey = nil;
+    NSArray *condKeys = @[@"conditions", @"conditionsArray", @"conditionsDetailArray",
+                          @"lotteryConditions", @"conditionList", @"joinConditions",
+                          @"detailArray", @"conditionsList", @"extraConditions"];
+    for (NSString *key in condKeys) {
         @try {
             id v = [lottery valueForKey:key];
-            if ([v isKindOfClass:[NSArray class]] && [(NSArray *)v count] > 0) { conds = v; break; }
+            if ([v isKindOfClass:[NSArray class]] && [(NSArray *)v count] > 0) { conds = v; hitKey = key; break; }
         } @catch (NSException *e) { }
     }
     if (!conds.count) {
         if (!diagDumped) {
             diagDumped = YES;
-            // 一次性 dump 该模型所有 NSString/数组型 ivar 名,定位真实条件字段
+            // 一次性 dump:本类+父类链的 ivar 名 + property 名,定位真实条件字段
             NSMutableArray *ivNames = [NSMutableArray array];
-            unsigned int cnt = 0;
-            Ivar *ivs = class_copyIvarList([lottery class], &cnt);
-            for (unsigned int i = 0; i < cnt && i < 60; i++) {
-                [ivNames addObject:[NSString stringWithFormat:@"%s", ivar_getName(ivs[i])]];
+            NSMutableArray *propNames = [NSMutableArray array];
+            Class c = [lottery class];
+            for (int depth = 0; c && depth < 4; depth++) {
+                unsigned int cnt = 0;
+                Ivar *ivs = class_copyIvarList(c, &cnt);
+                for (unsigned int i = 0; i < cnt && i < 60; i++) {
+                    [ivNames addObject:[NSString stringWithFormat:@"%s:%s",
+                                        depth == 0 ? "self" : class_getName(c), ivar_getName(ivs[i])]];
+                }
+                if (ivs) free(ivs);
+                unsigned int pcnt = 0;
+                objc_property_t *props = class_copyPropertyList(c, &pcnt);
+                for (unsigned int i = 0; i < pcnt && i < 60; i++) {
+                    [propNames addObject:[NSString stringWithFormat:@"%s", property_getName(props[i])]];
+                }
+                if (props) free(props);
+                c = class_getSuperclass(c);
             }
-            if (ivs) free(ivs);
-            FuLog(@"数据模型诊断:currentLottery(%@)未见 conditions 数组;ivar 列表: %@",
-                  NSStringFromClass([lottery class]), ivNames);
+            FuLog(@"数据模型诊断:currentLottery(%@)候选键均无数组;ivars: %@;props: %@",
+                  NSStringFromClass([lottery class]), ivNames, propNames);
         }
         cached = nil; return nil;
     }
+    if (hitKey && !diagDumped) {
+        diagDumped = YES;
+        FuLog(@"数据模型诊断:命中条件字段「%@」(%lu 项)", hitKey, (unsigned long)conds.count);
+    }
 
     // 逐条件读 content;type 一并打日志(首次)便于确认「发口令」条件的 type 值
+    // 0.7.18:去掉 _content/_type ivar 前置条件(protobuf 模型 ivar 在 _storage 里看不到),
+    // 直接 KVC 探测,异常即视为无该字段
     static BOOL dumpedConds = NO;
     NSMutableArray *candidates = [NSMutableArray array];
     for (id cond in conds) {
         if (![cond isKindOfClass:[NSObject class]]) continue;
         NSString *content = nil;
         NSNumber *type = nil;
-        Ivar ivC = class_getInstanceVariable([cond class], "_content");
-        if (ivC) {
-            @try { content = [cond valueForKey:@"content"]; } @catch (NSException *e) { }
-        }
-        Ivar ivT = class_getInstanceVariable([cond class], "_type");
-        if (ivT) {
-            @try { type = [cond valueForKey:@"type"]; } @catch (NSException *e) { }
-        }
+        @try { content = [cond valueForKey:@"content"]; } @catch (NSException *e) { }
+        @try { type = [cond valueForKey:@"type"]; } @catch (NSException *e) { }
         if (!dumpedConds) {
             FuLog(@"福袋条件: type=%@ content=%@", type, content);
         }
@@ -814,6 +829,13 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
         FuLog(@"弹幕口令推断:「%@」(权重 %ld)", best, (long)bestScore);
         return best;
     }
+    // 0.7.18:无候选不再静默——节流打一条原因,方便用户理解为什么公屏刷屏却没有口令
+    static NSTimeInterval lastNoCandLog = 0;
+    NSTimeInterval now2 = [[NSDate date] timeIntervalSince1970];
+    if (now2 - lastNoCandLog > 30.0) {
+        lastNoCandLog = now2;
+        FuLog(@"弹幕推断:无候选(本房间无「等N人在说」聚合信号,普通弹幕重复不单独放行)");
+    }
     return nil;
 }
 
@@ -921,6 +943,7 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
     }
     if (!tapped) {
         FuLog(@"评论注入失败:文本已填但未找到发送按钮");
+        [self dismissCommentComposerIfNeeded];
         return NO;
     }
     // 验证:发送成功后输入框会被清空(runloop 等最多 0.8s)
@@ -932,11 +955,37 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
         else after = ((UITextView *)target).text;
         if (after.length == 0) {
             FuLog(@"评论已真实发送(输入框已清空)");
+            [self dismissCommentComposerIfNeeded];
             return YES;
         }
     }
     FuLog(@"评论发送存疑:输入框文本未清空,可能未真正发出");
+    [self dismissCommentComposerIfNeeded];
     return NO;
+}
+
+// 0.7.18:评论输入面板若仍展开,自动点「取消」收起。
+// 此前面板开着不关——半透明遮罩+键盘挡住整个直播间,用户什么都点不了,
+// 福袋面板的 Lynx 倒计时也会因页面被遮罩暂停而冻结。
++ (void)dismissCommentComposerIfNeeded {
+    for (int i = 0; i < 2 && [self editableViews].count; i++) {
+        BOOL closed = NO;
+        for (UIView *v in [self viewsMatching:@[@"取消", @"收起", @"关闭"] limit:6]) {
+            if ([self tap:v]) { closed = YES; break; }
+        }
+        if (!closed) {
+            closed = [self tapAccessibilityElementMatching:@[@"取消", @"收起", @"关闭"]];
+        }
+        if (!closed) break;
+        // runloop 等待收起
+        NSDate *start = [NSDate date];
+        while (-[start timeIntervalSinceNow] > -0.6 && [self editableViews].count) {
+            [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+    }
+    if ([self editableViews].count) {
+        FuLog(@"提示:评论输入面板未能自动收起,请手动点「取消」关闭");
+    }
 }
 
 // 0.7.15:输入框定位失败时,节流 dump 视图树里疑似输入控件的类名,
