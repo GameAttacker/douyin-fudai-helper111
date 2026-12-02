@@ -59,6 +59,8 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 @property (assign, nonatomic) BOOL running;
 @property (assign, nonatomic) BOOL inRoom;
 @property (assign, nonatomic) BOOL bagSeenInRoom;
+@property (strong, nonatomic) NSDate *bagAbsentSince;   // 0.7.24:福袋消失起点(连续消失10s判定一轮结束)
+@property (assign, nonatomic) NSInteger bagRoundCount;  // 0.7.24:本房间福袋轮次
 @property (assign, nonatomic) NSInteger joinedInRoom;
 @property (assign, nonatomic) NSInteger patrolWaitSec;      // 本房间「无福袋」判定时长(15~45 随机)
 @property (strong, nonatomic) NSDate *roomEnteredAt;
@@ -174,12 +176,34 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     [self stepRedpackBagVisible:bagVisible];
 
     if (bagVisible) {
+        self.bagAbsentSince = nil;
         if (!self.bagSeenInRoom) {
             self.bagSeenInRoom = YES;
-            [self logOnce:@"检测到福袋出现"];
+            self.bagRoundCount += 1;
+            if (self.bagRoundCount > 1) {
+                // 0.7.24 关键修复:新一轮福袋必须重新发评论才算本轮参与——
+                // 每轮的口令条件独立判定,同口令去重标记必须清零,否则
+                // 第二轮永远不发评论、参与永远失效(0.7.22 日志 07:49:48 新一轮实测暴露)。
+                self.lastSentCommentCode = nil;
+                self.lastSentRedpackCode = nil;
+                self.pendingCode = nil;
+                self.lastCommentSentAt = nil;
+                FuLog(@"检测到福袋出现(第 %ld 轮,口令去重已重置)", (long)self.bagRoundCount);
+            } else {
+                FuLog(@"检测到福袋出现(第 1 轮)");
+            }
             [self startFastLane];   // 秒抢:福袋一出现就开 150ms 快速通道
         }
     } else {
+        // 0.7.24:bagSeenInRoom 此前只在进出房间时重置,福袋结束→新一轮出现
+        // 不会重新报告(07:49:48 新福袋没打"检测到福袋出现"的根因)。
+        // 连续消失 10s 判定本轮结束,重置检测标记。
+        if (!self.bagAbsentSince) self.bagAbsentSince = [NSDate date];
+        if (self.bagSeenInRoom &&
+            [[NSDate date] timeIntervalSinceDate:self.bagAbsentSince] >= 10.0) {
+            self.bagSeenInRoom = NO;
+            FuLog(@"福袋已结束(消失超10s),等待新一轮");
+        }
         [self maybePatrol];
         return;
     }
@@ -201,6 +225,8 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     FudaiConfig *cfg = [FudaiConfig shared];
     self.inRoom = YES;
     self.bagSeenInRoom = NO;
+    self.bagAbsentSince = nil;
+    self.bagRoundCount = 0;
     self.joinedInRoom = 0;
     self.roomEnteredAt = [NSDate date];
     self.lastLogSignature = nil;
@@ -230,6 +256,8 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     FuLog(@"离开直播间,累计参与 %ld 次", (long)self.joinedInRoom);
     self.inRoom = NO;
     self.bagSeenInRoom = NO;
+    self.bagAbsentSince = nil;
+    self.bagRoundCount = 0;
     self.joinedInRoom = 0;
     self.roomClassChain = nil;
     self.lastLogSignature = nil;
@@ -415,6 +443,10 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
                      usedTemplate:NO];
         }
     } else {
+        // 0.7.24:口令已发出(或已缓存待发)后,评论区快照不再有任何用途——
+        // 评论本身就是参与动作,已完成;数据模型有口令时也轮不到面板正则。
+        // 此前每 4s 采样+内容常变判"变化",每 5s 刷一条快照(用户看到的"复制评论区")。
+        if (self.lastSentCommentCode.length || self.pendingCode.length) return;
         // 0.7.18:面板文本快照只在【内容变化】时打(每 4s 比对一次),内容没变不重复刷屏;
         // 每 20s 强制打一条,证明引擎还活着。此前每 4s 无条件重复打,被误认为重复检索。
         static NSDate *lastCheck = nil;
