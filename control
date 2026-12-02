@@ -1,8 +1,8 @@
 Package: com.zhipu.fudaihelper
 Name: 抖音福袋助手 (Douyin Fudai Helper)
-Version: 0.7.22
+Version: 0.7.23
 Architecture: iphoneos-arm
-Description: 抖音直播间福袋自动化:超级/普通福袋自动参与、评论口令自动发送、无福袋自动切台巡逻、中奖横幅提醒;悬浮面板管理巡逻模式与参数(适配抖音 40.2.0/40.7.0,诊断自动识别有根/无根,面板顶部顺滑下滑关闭;0.7.22 修复 lotteryItemClick 开关切换导致面板反复开关:直调前读 lotteryPannelViewShowing 已开跳过;面板展开时 dump 无障碍树定位 H5 元素;hook 参与 JSB 观察真实 type/lotteryId 为直调取证;userHasOrdered=1 已参与防重复点击)
+Description: 抖音直播间福袋自动化:超级/普通福袋自动参与、评论口令自动发送、无福袋自动切台巡逻、中奖横幅提醒;悬浮面板管理巡逻模式与参数(适配抖音 40.2.0/40.7.0,诊断自动识别有根/无根,面板顶部顺滑下滑关闭;0.7.23 参与终极兜底:逆向确认原生侧无参与API且参与由H5页面发出,新增 WKWebView JS 注入直点 DOM 参与按钮+H5 DOM 文本 dump 诊断;面板状态判定修正为 hybridLotteryPanel 非 nil+view 挂窗验证,修复 0.7.22 面板状态恒 NO 导致跳过与 dump 全哑火)
 Maintainer: liudubin
 Author: liudubin
 Section: Tweaks

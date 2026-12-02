@@ -38,7 +38,7 @@ static NSArray<NSString *> *FuJoinTextKeys(void) {
     // 0.7.13:删掉裸「参与」。顶部悬浮条有「参与人数500+」,裸「参与」会命中它,
     // 导致误判为参与按钮(y=139 的 UILabel),福袋面板永远打不开、面板里的口令
     // 文案也永远抓不到(实测 0.7.12 日志)。只保留「动词+参与」的完整短语。
-    return @[@"立即参与", @"我要参与", @"去参与", @"立即参加", @"抢福袋", @"参与抽奖",
+    return @[@"参与福袋", @"立即参与", @"我要参与", @"去参与", @"立即参加", @"抢福袋", @"参与抽奖",
              @"马上参与", @"一键参与", @"参与领奖", @"点击参与",
              @"立即抢", @"马上抢", @"一键抢", @"抢购"];
 }
@@ -297,7 +297,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     // 因面板反复重建而冻结。评论福袋发评论即参与,本来就不需要这个面板。
     NSDate *entryNow = [NSDate date];
     if (self.entryTapCount >= 3) {
-        [self logOnce:@"面板参与按钮不可寻,已熔断入口点击(按钮三级兜底查找继续:UI树→无障碍→坐标)"];
+        [self logOnce:@"面板参与按钮不可寻,已熔断入口点击(参与按钮查找继续:UI树→H5注入→无障碍→坐标)"];
         // 一次性直读参与状态,确认 userHasOrdered/candidateState 字段语义
         static BOOL stateLogged = NO;
         if (!stateLogged) {

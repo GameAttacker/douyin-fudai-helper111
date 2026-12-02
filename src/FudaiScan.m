@@ -5,6 +5,7 @@
 #import "FudaiScan.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <WebKit/WebKit.h>
 
 static const NSInteger kMaxWalkNodes = 8000;
 static const NSInteger kMaxWalkDepth = 60;
@@ -30,6 +31,12 @@ BOOL FuIsOwnChrome(UIView *view) {
 + (BOOL)tapScreenPoint:(CGPoint)screenPoint;
 + (BOOL)tapFirstViewOfClassNameHint:(NSString *)hint;
 + (NSString *)accessibilityTextsJoinedLimit:(NSInteger)limit;
+// 0.7.23:H5 DOM 直点(WKWebView JS 注入)与诊断
++ (NSArray<WKWebView *> *)fuPanelWebViews;
++ (void)evalJSInPanelWebViews:(NSString *)js completion:(void (^)(NSString *desc, id result))done;
++ (BOOL)tapJoinButtonViaJS:(NSArray<NSString *> *)keywords;
++ (void)dumpPanelDomOnce;
++ (BOOL)lotteryPanelShowing;
 @end
 
 #pragma mark - 文本提取
@@ -527,13 +534,136 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     for (UIView *view in [self rankCandidates:low]) {
         if ([self tap:view]) return YES;
     }
+    // ⓪ H5 DOM 直点(0.7.23 核心):逆向确认原生侧无任何参与 API(melon 端点只有
+    // check_user_right/get_candidate_state/lottery_config/lottery_info),参与请求由
+    // H5 页面自身发出;福袋 JSB 通道仅 get_lottery_left_time/get_result_extra_info/
+    // real_time_refresh 三个方法,均与参与无关。唯一可靠路径:找到面板的 WKWebView,
+    // 注入 JS 直接点 DOM 里的「参与福袋」按钮。WKWebView 是公开类,完全可行。
+    if ([self tapJoinButtonViaJS:keywords]) return YES;
     // ① 无障碍兜底:Lynx 会把面板文本暴露成 accessibilityElements(label+屏幕frame)
     if ([self tapA11yElementMatching:keywords minYRatio:minYRatio]) return YES;
     // ② 面板特征坐标兜底:按钮固定在面板底部(水平居中、距底 ~13%)
     if ([self tapJoinButtonAtPanelBottom]) return YES;
-    // ③ 全部未命中且面板展开:dump 面板无障碍树,定位 H5 元素真实形态(30s 节流)
+    // ③ 全部未命中且面板展开:dump H5 DOM 文本 + 无障碍树(30s 节流)
+    [self dumpPanelDomOnce];
     [self dumpPanelA11yOnce];
     return NO;
+}
+
+// 收集 keyWindow 视图树里的全部 WKWebView(福袋面板的 H5 载体)
++ (NSArray<WKWebView *> *)fuPanelWebViews {
+    UIWindow *win = [self keyWindow];
+    if (!win) return @[];
+    NSMutableArray<WKWebView *> *out = [NSMutableArray array];
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:win];
+    NSInteger guard = 0;
+    while (queue.count && guard++ < 4000) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if ([v isKindOfClass:[WKWebView class]]) [out addObject:(WKWebView *)v];
+        [queue addObjectsFromArray:v.subviews];
+    }
+    return out;
+}
+
+// 向面板 WKWebView 执行 JS,completion 在主队列异步回调
++ (void)evalJSInPanelWebViews:(NSString *)js
+                   completion:(void (^)(NSString *desc, id result))done {
+    NSArray<WKWebView *> *wvs = [self fuPanelWebViews];
+    if (!wvs.count) {
+        static NSDate *lastEmptyLog = nil;
+        NSDate *now = [NSDate date];
+        if (!lastEmptyLog || [now timeIntervalSinceDate:lastEmptyLog] > 15.0) {
+            lastEmptyLog = now;
+            FuLog(@"H5注入:窗口内没有 WKWebView(福袋面板未展开)");
+        }
+        if (done) done(@"none", nil);
+        return;
+    }
+    for (WKWebView *wv in wvs) {
+        [wv evaluateJavaScript:js
+             completionHandler:^(id result, NSError *error) {
+            NSString *desc = error
+                ? [NSString stringWithFormat:@"err:%@", error.localizedDescription]
+                : ([result isKindOfClass:[NSString class]] ? result : [result description]);
+            if (done) done(desc, result);
+        }];
+    }
+}
+
+// H5 DOM 直点「参与福袋」:精确/包含匹配关键词,取文本最短的命中节点(按钮通常比
+// 容器文本短);touchstart/touchend/mouseup/click 全事件派发(H5 可能监听任一)。
+// 异步特性决定不做同步记账(返回 NO):真实参与与否由 userHasOrdered 直读确认,
+// 异步 completion 打日志「H5注入:已点击参与按钮」。
++ (BOOL)tapJoinButtonViaJS:(NSArray<NSString *> *)keywords {
+    if (!keywords.count) return NO;
+    static NSDate *lastTry = nil;
+    NSDate *now = [NSDate date];
+    if (lastTry && [now timeIntervalSinceDate:lastTry] < 2.0) return NO;
+    lastTry = now;
+    if (![self lotteryPanelShowing]) return NO;
+    NSString *kwJoined = [keywords componentsJoinedByString:@"|"];
+    NSString *js = [NSString stringWithFormat:
+        @"(function(){"
+        "var kws='%@'.split('|');"
+        "var nodes=document.querySelectorAll('button,a,div,span,p,[role=button]');"
+        "var best=null,bt='';"
+        "for(var i=0;i<nodes.length;i++){"
+        " var e=nodes[i];"
+        " var t=(e.innerText||e.textContent||'').replace(/\\s+/g,'');"
+        " if(!t||t.length>16)continue;"
+        " for(var j=0;j<kws.length;j++){"
+        "  if(t===kws[j]||t.indexOf(kws[j])>=0){"
+        "   if(!best||t.length<bt.length){best=e;bt=t;}break;"
+        "  }"
+        " }"
+        "}"
+        "if(!best)return 'nf';"
+        "var r=best.getBoundingClientRect();"
+        "var o={clientX:r.left+r.width/2,clientY:r.top+r.height/2,bubbles:true,cancelable:true,view:window};"
+        "var evs=['touchstart','touchend','mousedown','mouseup','click'];"
+        "for(var k=0;k<evs.length;k++){try{best.dispatchEvent(new Event(evs[k],o));}catch(e){}}"
+        "try{best.click();}catch(e){}"
+        "return 'clicked:'+bt;"
+        "})()", kwJoined];
+    [self evalJSInPanelWebViews:js
+                     completion:^(NSString *desc, id result) {
+        static NSDate *lastClickedLog = nil, *lastMissLog = nil;
+        NSDate *n2 = [NSDate date];
+        if ([desc hasPrefix:@"clicked"]) {
+            if (!lastClickedLog || [n2 timeIntervalSinceDate:lastClickedLog] > 8.0) {
+                lastClickedLog = n2;
+                FuLog(@"H5注入:已点击参与按钮「%@」(等待 userHasOrdered 确认)", desc);
+            }
+        } else if (![desc isEqualToString:@"none"]) {
+            if (!lastMissLog || [n2 timeIntervalSinceDate:lastMissLog] > 15.0) {
+                lastMissLog = n2;
+                FuLog(@"H5注入未命中:%@", desc);
+            }
+        }
+    }];
+    return NO;
+}
+
+// H5 面板 DOM 文本 dump(30s 节流):直接看 H5 页面里有什么文本,
+// 对 WebView 面板比 a11y dump 有效得多——参与按钮的真实文案一目了然。
++ (void)dumpPanelDomOnce {
+    if (![self lotteryPanelShowing]) return;
+    static NSDate *lastDump = nil;
+    NSDate *now = [NSDate date];
+    if (lastDump && [now timeIntervalSinceDate:lastDump] < 30.0) return;
+    lastDump = now;
+    NSString *js = @"(function(){var b=document.body;"
+        "var t=b?(b.innerText||b.textContent||''):'';"
+        "return t.replace(/\\s+/g,' ').substring(0,700);})()";
+    [self evalJSInPanelWebViews:js
+                     completion:^(NSString *desc, id result) {
+        if ([result isKindOfClass:[NSString class]] && ((NSString *)result).length > 3) {
+            FuLog(@"H5面板DOM文本:\n%@", result);
+        } else {
+            FuLog(@"H5面板DOM dump失败:%@", desc);
+        }
+    }];
 }
 
 // 收集一个无障碍节点的全部子元素。
@@ -1276,9 +1406,26 @@ static NSMutableArray *sLotteryFragments = nil;
     id fragment = [self currentLotteryFragment];
     if (!fragment) return NO;
     @try {
-        if ([fragment respondsToSelector:@selector(lotteryPannelViewShowing)]) {
-            id v = [fragment valueForKey:@"lotteryPannelViewShowing"];
-            if ([v isKindOfClass:[NSNumber class]]) return [v boolValue];
+        // 0.7.23 关键修正:0.7.22 日志显示 lotteryPannelViewShowing 在面板打开时
+        // 不置位(直调 3 次后「跳过直调」日志一次没出现)。真正持有面板控制器的是
+        // Fragment 的 hybridLotteryPanel 属性(IESHYControllerProtocol,H5 面板)。
+        // 非 nil 还要验证其 view 挂在 window 上,防关闭后引用残留导致误判。
+        id hybrid = nil;
+        @try { hybrid = [fragment valueForKey:@"hybridLotteryPanel"]; } @catch (NSException *e) { }
+        if (hybrid) {
+            UIView *hv = nil;
+            @try {
+                if ([hybrid respondsToSelector:@selector(view)]) {
+                    hv = [hybrid performSelector:@selector(view)];
+                }
+            } @catch (NSException *e) { }
+            if (!hv || hv.window) return YES;   // 拿不到 view 就保守认为展开
+        }
+        NSString *flags[2] = { @"lotteryPannelViewShowing", @"lotteryActivityIsShowing" };
+        for (NSUInteger i = 0; i < 2; i++) {
+            id v = nil;
+            @try { v = [fragment valueForKey:flags[i]]; } @catch (NSException *e) { }
+            if ([v isKindOfClass:[NSNumber class]] && [v boolValue]) return YES;
         }
     } @catch (NSException *e) { }
     return NO;
