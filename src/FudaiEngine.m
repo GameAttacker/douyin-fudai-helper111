@@ -192,6 +192,20 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
             } else {
                 FuLog(@"检测到福袋出现(第 1 轮)");
             }
+            // 0.7.25 多条件福袋:每轮报告一次无法自动完成的条件(分享/粉丝团/未知类型),
+            // 条件含「关注」且开关开时自动点关注(免费;粉丝团扣钻/分享需人工,绝不自动)
+            NSString *unhandled = [FudaiScan lotteryUnhandledConditionText];
+            if (unhandled.length) {
+                FuLog(@"第 %ld 轮存在无法自动完成的条件:%@", (long)self.bagRoundCount, unhandled);
+            }
+            if (cfg.autoFollow && [FudaiScan lotteryHasFollowCondition]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    if ([FudaiScan tapFollowButtonForLottery]) {
+                        FuLog(@"已为福袋条件自动点关注");
+                    }
+                });
+            }
             [self startFastLane];   // 秒抢:福袋一出现就开 150ms 快速通道
         }
     } else {
@@ -442,28 +456,10 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
                            source:(danmaku ? @"弹幕/面板口令" : @"官方口令")
                      usedTemplate:NO];
         }
-    } else {
-        // 0.7.24:口令已发出(或已缓存待发)后,评论区快照不再有任何用途——
-        // 评论本身就是参与动作,已完成;数据模型有口令时也轮不到面板正则。
-        // 此前每 4s 采样+内容常变判"变化",每 5s 刷一条快照(用户看到的"复制评论区")。
-        if (self.lastSentCommentCode.length || self.pendingCode.length) return;
-        // 0.7.18:面板文本快照只在【内容变化】时打(每 4s 比对一次),内容没变不重复刷屏;
-        // 每 20s 强制打一条,证明引擎还活着。此前每 4s 无条件重复打,被误认为重复检索。
-        static NSDate *lastCheck = nil;
-        static NSDate *lastLog = nil;
-        static NSString *lastSig = nil;
-        static NSInteger dumpCount = 0;
-        if (lastCheck && [now timeIntervalSinceDate:lastCheck] < 4.0) return;
-        lastCheck = now;
-        NSString *sig = [FudaiScan joinedTextsLimit:40];
-        BOOL force = !lastLog || [now timeIntervalSinceDate:lastLog] > 20.0;
-        if (force || !lastSig || ![sig isEqualToString:lastSig]) {
-            lastLog = now;
-            lastSig = sig;
-            dumpCount += 1;
-            FuLog(@"面板文本快照(#%ld):%@", (long)dumpCount, sig);
-        }
     }
+    // 0.7.25:面板文本快照已彻底移除——它是 0.7.14 时代的诊断工具(口令提取失败时
+    // 看屏上有什么文本),数据模型提取稳定后已无用;且评论区内容一直在变,
+    // 每 4s 比对都判"变化",每 5s 刷一条,被用户当成"复制评论区"。
 }
 
 #pragma mark - 秒抢快速通道

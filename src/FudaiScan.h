@@ -80,6 +80,17 @@ extern BOOL FuIsOwnChrome(UIView *view);
 /// 参与状态直读:candidateState 原始值(nil=未知;逆向参考:==3 为候选/已参与态)
 + (NSNumber *)lotteryCandidateState;
 
+/// 0.7.25 多条件福袋:当前福袋无法自动完成的条件描述(nil=全部可自动处理或字段未就绪)。
+/// 分类依据官方 description_p/内容:口令评论→自动发;关注→自动点(看 autoFollow 开关);
+/// 分享/粉丝团/未知类型→无法自动完成,如实报告。
++ (NSString *)lotteryUnhandledConditionText;
+
+/// 当前福袋条件里是否含「关注」类条件(供引擎按 autoFollow 开关自动点关注)
++ (BOOL)lotteryHasFollowCondition;
+
+/// 精准点直播间主播区的「关注」按钮(精确文本匹配,排除「已关注」/评论/勋章文本)
++ (BOOL)tapFollowButtonForLottery;
+
 /// 静默版:抽不到不打「未匹配」日志(供参与前每拍抓取,避免刷屏)
 + (NSString *)extractCodeQuiet:(BOOL)quiet;
 

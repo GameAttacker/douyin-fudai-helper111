@@ -68,6 +68,7 @@ extern NSString *FuPatrolModeName(FuPatrolMode mode);
 @property (assign, nonatomic) BOOL normalBagAuto;     // 普通福袋 · 自动参与
 @property (assign, nonatomic) BOOL codeCommentAuto;   // 评论口令自动发送
 @property (assign, nonatomic) BOOL danmakuInfer;      // 弹幕口令推断(默认关:热评刷屏会被误当口令发出)
+@property (assign, nonatomic) BOOL autoFollow;        // 福袋条件含「关注」时自动点关注(默认开,免费安全)
 @property (assign, nonatomic) BOOL roomPatrolAuto;    // 直播间自动巡逻(无福袋自动切台)
 @property (assign, nonatomic) BOOL winBanner;         // 中奖横幅提醒
 @property (assign, nonatomic) BOOL detectOnly;        // 仅检测模式(灰度观察)

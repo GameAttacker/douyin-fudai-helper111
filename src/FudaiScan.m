@@ -37,6 +37,11 @@ BOOL FuIsOwnChrome(UIView *view) {
 + (BOOL)tapJoinButtonViaJS:(NSArray<NSString *> *)keywords;
 + (void)dumpPanelDomOnce;
 + (BOOL)lotteryPanelShowing;
+// 0.7.25 多条件福袋
++ (NSArray *)currentLotteryConditions;
++ (NSString *)lotteryUnhandledConditionText;
++ (BOOL)lotteryHasFollowCondition;
++ (BOOL)tapFollowButtonForLottery;
 @end
 
 #pragma mark - 文本提取
@@ -908,10 +913,19 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
         if (![cond isKindOfClass:[NSObject class]]) continue;
         NSString *content = nil;
         NSNumber *type = nil;
+        NSString *desc = nil;
+        NSNumber *needDiamond = nil, *fansLevel = nil;
         @try { content = [cond valueForKey:@"content"]; } @catch (NSException *e) { }
         @try { type = [cond valueForKey:@"type"]; } @catch (NSException *e) { }
+        // 0.7.25:Condition 模型(逆向确认 LotteryInfoRedisCache_Condition)还有
+        // description_p(官方人话描述)/needDiamondCount/fansClubLevel 字段,
+        // 运行时直接读官方描述,不用猜 type 数字语义。
+        @try { desc = [cond valueForKey:@"description_p"]; } @catch (NSException *e) { }
+        @try { needDiamond = [cond valueForKey:@"needDiamondCount"]; } @catch (NSException *e) { }
+        @try { fansLevel = [cond valueForKey:@"fansClubLevel"]; } @catch (NSException *e) { }
         if (!dumpedConds) {
-            FuLog(@"福袋条件: type=%@ content=%@", type, content);
+            FuLog(@"福袋条件: type=%@ content=%@ desc=%@ 需钻=%@ 团等级=%@",
+                  type, content, desc, needDiamond, fansLevel);
         }
         if ([content isKindOfClass:[NSString class]]) {
             content = [content stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -931,6 +945,120 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
         FuLog(@"数据模型口令:「%@」(共 %lu 个条件)", cached, (unsigned long)candidates.count);
     }
     return cached;
+}
+
+#pragma mark - 多条件福袋(0.7.25)
+
+// 当前福袋的参与条件数组(Fragment→store→currentLottery→conditionsArray,兼容多候选键)
++ (NSArray *)currentLotteryConditions {
+    id fragment = [self currentLotteryFragment];
+    if (!fragment) return nil;
+    id lottery = nil;
+    @try { lottery = [fragment valueForKeyPath:@"store.currentLottery"]; } @catch (NSException *e) { }
+    if (!lottery) return nil;
+    for (NSString *key in @[@"conditionsArray", @"conditions", @"conditionsDetailArray",
+                            @"lotteryConditions", @"conditionList", @"joinConditions"]) {
+        @try {
+            id v = [lottery valueForKey:key];
+            if ([v isKindOfClass:[NSArray class]] && [(NSArray *)v count] > 0) return v;
+        } @catch (NSException *e) { }
+    }
+    return nil;
+}
+
+// 单条件的官方描述串(desc 优先,content 兜底;Condition 模型逆向确认有 description_p)
+static NSString *FuCondText(id cond) {
+    NSString *desc = nil, *content = nil;
+    @try { desc = [cond valueForKey:@"description_p"]; } @catch (NSException *e) { }
+    @try { content = [cond valueForKey:@"content"]; } @catch (NSException *e) { }
+    NSString *t = [desc isKindOfClass:[NSString class]] && desc.length ? desc : content;
+    return [t isKindOfClass:[NSString class]] ? t : @"";
+}
+
++ (NSString *)lotteryUnhandledConditionText {
+    NSArray *conds = [self currentLotteryConditions];
+    if (!conds.count) return nil;
+    NSMutableArray *unhandled = [NSMutableArray array];
+    for (id cond in conds) {
+        if (![cond isKindOfClass:[NSObject class]]) continue;
+        NSString *text = FuCondText(cond);
+        NSNumber *type = nil, *fans = nil;
+        @try { type = [cond valueForKey:@"type"]; } @catch (NSException *e) { }
+        @try { fans = [cond valueForKey:@"fansClubLevel"]; } @catch (NSException *e) { }
+        if (FuLooksLikeCodeCandidate(text)) continue;               // 口令评论:已自动完成
+        if ([text containsString:@"关注"]) continue;                 // 关注:autoFollow 自动点
+        if ([text containsString:@"粉丝团"] || fans.intValue > 0) {
+            [unhandled addObject:[NSString stringWithFormat:@"加入粉丝团%@(需人工/可能扣钻)",
+                                  fans.intValue > 0 ? [NSString stringWithFormat:@" 等级%ld", (long)fans.intValue] : @""]];
+            continue;
+        }
+        if ([text containsString:@"分享"]) {
+            [unhandled addObject:@"分享直播间(需人工分享)"];
+            continue;
+        }
+        [unhandled addObject:[NSString stringWithFormat:@"未知条件 type=%@ desc=%@",
+                              type, text.length ? text : @"?"]];
+    }
+    return unhandled.count ? [unhandled componentsJoinedByString:@";"] : nil;
+}
+
++ (BOOL)lotteryHasFollowCondition {
+    NSArray *conds = [self currentLotteryConditions];
+    if (!conds.count) return NO;
+    for (id cond in conds) {
+        if (![cond isKindOfClass:[NSObject class]]) continue;
+        NSString *text = FuCondText(cond);
+        if (FuLooksLikeCodeCandidate(text)) continue;
+        if ([text containsString:@"关注"]) return YES;
+    }
+    return NO;
+}
+
+// 精准点直播间主播区的「关注」按钮:精确文本匹配(排除「已关注」/评论文本/
+// 勋章文案),位置限定顶部主播区(y<40%屏高)。UI 树找不到再走无障碍精确匹配。
++ (BOOL)tapFollowButtonForLottery {
+    UIWindow *win = [self keyWindow];
+    if (!win) return NO;
+    CGFloat H = win.bounds.size.height;
+    __block BOOL done = NO;
+    [self walkFrom:win block:^(UIView *view, NSInteger depth, BOOL *stop) {
+        if (done) { *stop = YES; return; }
+        if (FuIsOwnChrome(view)) return;
+        NSString *text = nil;
+        if ([view isKindOfClass:[UILabel class]]) text = [(UILabel *)view text];
+        else if ([view isKindOfClass:[UIButton class]]) text = [(UIButton *)view currentTitle];
+        if (![text isEqualToString:@"关注"]) return;   // 精确匹配,已关注/点点关注等一律排除
+        CGRect f = [view convertRect:view.bounds toView:nil];
+        if (f.size.width < 10 || f.size.height < 8) return;
+        if (CGRectGetMidY(f) > H * 0.4) return;
+        if ([self tap:view]) { done = YES; *stop = YES; }
+    }];
+    if (done) return YES;
+    // 无障碍兜底:精确 label 匹配 + 位置过滤
+    UIWindow *w2 = [self keyWindow];
+    if (!w2) return NO;
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:w2];
+    NSInteger seen = 0;
+    while (queue.count && seen++ < 3000 && !done) {
+        id node = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if (![node respondsToSelector:@selector(accessibilityLabel)]) continue;
+        [queue addObjectsFromArray:FuA11yChildrenOf(node)];
+        NSString *label = [node accessibilityLabel] ?: @"";
+        if (![label isEqualToString:@"关注"]) continue;
+        if (![node respondsToSelector:@selector(accessibilityFrame)]) continue;
+        CGRect f = [(id)node accessibilityFrame];
+        if (f.size.width < 10 || f.size.height < 8) continue;
+        if (CGRectGetMidY(f) > H * 0.4) continue;
+        if ([node respondsToSelector:@selector(accessibilityActivate)]) {
+            @try {
+                [(id)node accessibilityActivate];
+                done = YES;
+                FuLog(@"无障碍命中关注按钮「%@」%@", label, NSStringFromCGRect(f));
+            } @catch (NSException *e) { }
+        }
+    }
+    return done;
 }
 
 + (NSString *)extractCodeQuiet:(BOOL)quiet {
@@ -1002,10 +1130,8 @@ static BOOL FuLooksLikeCodeCandidate(NSString *s) {
         if (inferred.length) return inferred;
     }
 
-    if (!quiet) {
-        FuLog(@"口令提取:未匹配(文本 %ld 字: %@)", (long)texts.length,
-              [texts substringToIndex:MIN(texts.length, 200)]);
-    }
+    // 0.7.25:不再 dump 未匹配文本(面板文本快照已移除——数据模型提取稳定后,
+    // 该诊断既无用又会把 1124 字评论区内容刷进日志)
     return nil;
 }
 

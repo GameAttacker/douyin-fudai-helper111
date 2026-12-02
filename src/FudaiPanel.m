@@ -152,6 +152,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
 @property (strong, nonatomic) FudaiSwitchRow *normalRow;
 @property (strong, nonatomic) FudaiSwitchRow *codeRow;
 @property (strong, nonatomic) FudaiSwitchRow *danmakuRow;
+@property (strong, nonatomic) FudaiSwitchRow *followRow;
 @property (strong, nonatomic) FudaiSwitchRow *redpackRow;
 @property (strong, nonatomic) FudaiSwitchRow *instantRow;
 @property (strong, nonatomic) FudaiSwitchRow *patrolRow;
@@ -461,6 +462,10 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
                                       tint:[UIColor colorWithRed:0.85 green:0.55 blue:0.20 alpha:1.0]
                                      title:@"弹幕口令推断(实验)"
                                   subtitle:@"默认关。开:从公屏聊天高频短语猜口令,可能误发热评"];
+    self.followRow = [self addSwitchRowTo:stack icon:@"person.badge.plus"
+                                      tint:[UIColor colorWithRed:0.30 green:0.62 blue:0.90 alpha:1.0]
+                                     title:@"自动关注(福袋条件)"
+                                  subtitle:@"默认开。福袋条件含「关注」时自动点关注,免费安全"];
     self.redpackRow = [self addSwitchRowTo:stack icon:@"yensign.circle.fill"
                                       tint:[UIColor colorWithRed:1.0 green:0.42 blue:0.36 alpha:1.0]
                                      title:@"红包口令自动发送"
@@ -486,6 +491,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
     self.normalRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"normal" on:on]; };
     self.codeRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"code" on:on]; };
     self.danmakuRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"danmaku" on:on]; };
+    self.followRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"follow" on:on]; };
     self.redpackRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"redpack" on:on]; };
     self.instantRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"instant" on:on]; };
     self.patrolRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"patrol" on:on]; };
@@ -774,6 +780,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
     else if ([flag isEqualToString:@"normal"]) cfg.normalBagAuto = on;
     else if ([flag isEqualToString:@"code"]) cfg.codeCommentAuto = on;
     else if ([flag isEqualToString:@"danmaku"]) cfg.danmakuInfer = on;
+    else if ([flag isEqualToString:@"follow"]) cfg.autoFollow = on;
     else if ([flag isEqualToString:@"redpack"]) cfg.redPacketAuto = on;
     else if ([flag isEqualToString:@"instant"]) cfg.instantGrab = on;
     else if ([flag isEqualToString:@"patrol"]) cfg.roomPatrolAuto = on;
@@ -909,6 +916,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
     self.normalRow.on = cfg.normalBagAuto;
     self.codeRow.on = cfg.codeCommentAuto;
     self.danmakuRow.on = cfg.danmakuInfer;
+    self.followRow.on = cfg.autoFollow;
     self.redpackRow.on = cfg.redPacketAuto;
     self.instantRow.on = cfg.instantGrab;
     self.patrolRow.on = cfg.roomPatrolAuto;
