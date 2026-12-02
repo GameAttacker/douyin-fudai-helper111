@@ -177,6 +177,9 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 
     [self detectWin];
     [self stepDrawMonitor];   // 0.7.26:开奖监控(参与过的福袋开奖后输出中奖/未中奖)
+    // 0.7.27:开奖结果弹窗自动关闭(H5 点「知道了」)——弹窗不关会挡住
+    // 福袋浮球与后续参与,0.7.26 实测第二个福袋抢不了的直接原因
+    [FudaiScan dismissLotteryResultPopupViaJS];
 
     BOOL detectOnly = cfg.detectOnly || cfg.patrolMode == FuPatrolModeDetectOnly;
     BOOL bagVisible = [FudaiScan hasVisibleViewMatching:FuBagTextKeys()];
@@ -191,6 +194,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
             self.drawReported = NO;
             self.drawWaitUntil = nil;
             self.roomWinSeen = NO;
+            self.entryTapCount = 0;   // 0.7.27:上一轮的熔断计数不带入新轮次(弹窗期熔断后新福袋要能继续点入口)
             if (self.bagRoundCount > 1) {
                 // 0.7.24 关键修复:新一轮福袋必须重新发评论才算本轮参与——
                 // 每轮的口令条件独立判定,同口令去重标记必须清零,否则
@@ -660,6 +664,11 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     NSInteger wait = MAX(10, cfg.drawWaitSec);
     self.drawWaitUntil = [[NSDate date] dateByAddingTimeInterval:(NSTimeInterval)wait];
     FuLog(@"已进入开奖等待期 %lds,期间无新福袋切下一间", (long)wait);
+    // 0.7.27:开奖后立即重新判定房间福袋——同房间第二个福袋已出现时,
+    // 下一拍就触发「发现福袋(第N+1轮)」重新参与,不等 10s 消失判定;
+    // 若无新福袋,轮次保持重置,开奖等待期到期后正常切台。
+    self.bagSeenInRoom = NO;
+    self.bagAbsentSince = nil;
     [self fireStateChange];
 }
 

@@ -35,6 +35,7 @@ BOOL FuIsOwnChrome(UIView *view) {
 + (NSArray<WKWebView *> *)fuPanelWebViews;
 + (void)evalJSInPanelWebViews:(NSString *)js completion:(void (^)(NSString *desc, id result))done;
 + (BOOL)tapJoinButtonViaJS:(NSArray<NSString *> *)keywords;
++ (void)dismissLotteryResultPopupViaJS;
 + (void)dumpPanelDomOnce;
 + (BOOL)lotteryPanelShowing;
 // 0.7.25 多条件福袋
@@ -650,10 +651,56 @@ static BOOL FuSynthesizeTap(UIView *view, CGPoint point) {
     return NO;
 }
 
+// 0.7.27:开奖结果弹窗自动关闭。0.7.26 实测:福袋开奖后 H5 弹出
+// 「没抽中福袋 送你一个好运气~ 100+人已参与，查看幸运观众 知道了」,
+// 不自动关就挡住整个直播间——后续 H5 注入全是 nf(DOM 里只有弹窗文本),
+// 福袋浮球点不到,第二个福袋也抢不了。
+// 做法:JS 判定页面同时含弹窗特征词和「知道了」按钮,命中就全事件派发点击。
++ (void)dismissLotteryResultPopupViaJS {
+    static NSDate *lastTry = nil;
+    NSDate *now = [NSDate date];
+    if (lastTry && [now timeIntervalSinceDate:lastTry] < 3.0) return;
+    lastTry = now;
+    NSString *js = @"(function(){"
+        "var b=document.body;"
+        "var t=b?(b.innerText||b.textContent||''):'';"
+        "if(t.indexOf('知道了')<0)return 'nf';"
+        "var popup=(t.indexOf('没抽中')>=0||t.indexOf('恭喜中奖')>=0||"
+        " t.indexOf('中奖记录')>=0||t.indexOf('查看幸运观众')>=0||t.indexOf('好运气')>=0);"
+        "if(!popup)return 'nf';"
+        "var nodes=document.querySelectorAll('button,a,div,span,p,[role=button]');"
+        "var best=null,bt='';"
+        "for(var i=0;i<nodes.length;i++){"
+        " var e=nodes[i];"
+        " var s=(e.innerText||e.textContent||'').replace(/\\s+/g,'');"
+        " if(!s||s.length>8)continue;"
+        " if(s.indexOf('知道了')>=0){if(!best||s.length<bt.length){best=e;bt=s;}}"
+        "}"
+        "if(!best)return 'nf';"
+        "var r=best.getBoundingClientRect();"
+        "var o={clientX:r.left+r.width/2,clientY:r.top+r.height/2,bubbles:true,cancelable:true,view:window};"
+        "var evs=['touchstart','touchend','mousedown','mouseup','click'];"
+        "for(var k=0;k<evs.length;k++){try{best.dispatchEvent(new Event(evs[k],o));}catch(e){}}"
+        "try{best.click();}catch(e){}"
+        "return 'clicked:'+bt;"
+        "})()";
+    [self evalJSInPanelWebViews:js
+                     completion:^(NSString *desc, id result) {
+        if ([desc hasPrefix:@"clicked"]) {
+            static NSDate *lastOk = nil;
+            NSDate *n2 = [NSDate date];
+            if (!lastOk || [n2 timeIntervalSinceDate:lastOk] > 5.0) {
+                lastOk = n2;
+                FuLogKey(@"已点「知道了」关闭开奖结果弹窗");
+            }
+        }
+        // nf=无弹窗,none=无 WebView:静默,不打日志
+    }];
+}
+
 // H5 面板 DOM 文本 dump(30s 节流):直接看 H5 页面里有什么文本,
 // 对 WebView 面板比 a11y dump 有效得多——参与按钮的真实文案一目了然。
-+ (void)dumpPanelDomOnce {
-    if (![self lotteryPanelShowing]) return;
++ (void)dumpPanelDomOnce {    if (![self lotteryPanelShowing]) return;
     static NSDate *lastDump = nil;
     NSDate *now = [NSDate date];
     if (lastDump && [now timeIntervalSinceDate:lastDump] < 30.0) return;
@@ -1677,8 +1724,9 @@ static NSMutableArray *sLotteryFragments = nil;
     return nil;
 }
 
-// 0.7.26:开奖判定。realDrawTime 出现(NSDate 或 Unix 时间戳)或 status 进入开奖态。
-// status 语义未完全确认,保守判定:任一信号命中即视为已开奖。
+// 0.7.26:开奖判定。只认 realDrawTime(NSDate 或 Unix 时间戳)——
+// 0.7.27 修正:去掉 status>=2 判定,实测出现 candidateState=2(语义未知),
+// status 字段语义未确认,避免把"进行中"误判成"已开奖"而误报未中奖。
 + (BOOL)lotteryHasDrawn {
     id fragment = [self currentLotteryFragment];
     if (!fragment) return NO;
@@ -1688,8 +1736,6 @@ static NSMutableArray *sLotteryFragments = nil;
         id drawn = [lottery valueForKey:@"realDrawTime"];
         if ([drawn isKindOfClass:[NSDate class]]) return YES;
         if ([drawn isKindOfClass:[NSNumber class]] && [drawn longLongValue] > 0) return YES;
-        id status = [lottery valueForKey:@"status"];
-        if ([status isKindOfClass:[NSNumber class]] && [status integerValue] >= 2) return YES;
     } @catch (NSException *e) { }
     return NO;
 }

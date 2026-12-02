@@ -85,6 +85,8 @@ extern BOOL FuIsOwnChrome(UIView *view);
 + (BOOL)lotteryHasDrawn;
 /// 开奖摘要(如「中奖名单 12 人」;未开奖返回 nil)
 + (NSString *)lotteryDrawSummary;
+/// H5 自动点「知道了」关闭开奖结果弹窗(防弹窗挡住后续福袋参与;3s 节流)
++ (void)dismissLotteryResultPopupViaJS;
 
 /// 0.7.25 多条件福袋:当前福袋无法自动完成的条件描述(nil=全部可自动处理或字段未就绪)。
 /// 分类依据官方 description_p/内容:口令评论→自动发;关注→自动点(看 autoFollow 开关);
