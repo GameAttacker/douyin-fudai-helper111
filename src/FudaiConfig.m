@@ -19,6 +19,7 @@ static NSString *const kRedPacketAuto     = @"redPacketAuto";
 static NSString *const kInstantGrab       = @"instantGrab";
 static NSString *const kRoomPatrolAuto    = @"roomPatrolAuto";
 static NSString *const kWinBanner         = @"winBanner";
+static NSString *const kQuietLog          = @"quietLog";
 static NSString *const kDetectOnly        = @"detectOnly";
 static NSString *const kPatrolMinSec      = @"patrolMinSec";
 static NSString *const kPatrolMaxSec      = @"patrolMaxSec";
@@ -27,6 +28,8 @@ static NSString *const kMaxJoinPerRoom    = @"maxJoinPerRoom";
 static NSString *const kDailyJoinLimit    = @"dailyJoinLimit";
 static NSString *const kPatrolRoomTarget  = @"patrolRoomTarget";
 static NSString *const kTapDelayMs        = @"tapDelayMs";
+static NSString *const kMaxDrawWaitSec    = @"maxDrawWaitSec";
+static NSString *const kDrawWaitSec       = @"drawWaitSec";
 static NSString *const kCodeTemplate      = @"codeTemplate";
 static NSString *const kShowFloatingBall  = @"showFloatingBall";
 static NSString *const kTodayJoin         = @"todayJoin";
@@ -102,6 +105,8 @@ static NSString *FuTodayKey(void) {
         kMaxJoinPerRoom: @3,
         kDailyJoinLimit: @0,
         kPatrolRoomTarget: @8,
+        kMaxDrawWaitSec: @300,
+        kDrawWaitSec: @60,
         kTapDelayMs: @600,
         kCodeTemplate: @"口令",
         kShowFloatingBall: @YES,
@@ -138,6 +143,7 @@ static NSString *FuTodayKey(void) {
     _instantGrab = [d boolForKey:kInstantGrab];
     _roomPatrolAuto = [d boolForKey:kRoomPatrolAuto];
     _winBanner = [d boolForKey:kWinBanner];
+    _quietLog = [d boolForKey:kQuietLog];   // 未设置时为 NO,即默认关闭(正常显示全部日志)
     _detectOnly = [d boolForKey:kDetectOnly];
 
     _patrolMinSec = [d integerForKey:kPatrolMinSec];
@@ -146,6 +152,9 @@ static NSString *FuTodayKey(void) {
     _maxJoinPerRoom = [d integerForKey:kMaxJoinPerRoom];
     _dailyJoinLimit = [d integerForKey:kDailyJoinLimit];
     _patrolRoomTarget = [d integerForKey:kPatrolRoomTarget];
+    // 未设置时用默认值(300/60),避免 integerForKey 缺省 0 被当成"不限/不等"
+    _maxDrawWaitSec = [d objectForKey:kMaxDrawWaitSec] == nil ? 300 : [d integerForKey:kMaxDrawWaitSec];
+    _drawWaitSec = [d objectForKey:kDrawWaitSec] == nil ? 60 : [d integerForKey:kDrawWaitSec];
     _tapDelayMs = [d integerForKey:kTapDelayMs];
     _codeTemplate = [d stringForKey:kCodeTemplate] ?: @"口令";
     _showFloatingBall = [d boolForKey:kShowFloatingBall];
@@ -178,6 +187,7 @@ static NSString *FuTodayKey(void) {
     [d setBool:_instantGrab forKey:kInstantGrab];
     [d setBool:_roomPatrolAuto forKey:kRoomPatrolAuto];
     [d setBool:_winBanner forKey:kWinBanner];
+    [d setBool:_quietLog forKey:kQuietLog];
     [d setBool:_detectOnly forKey:kDetectOnly];
     [d setInteger:_patrolMinSec forKey:kPatrolMinSec];
     [d setInteger:_patrolMaxSec forKey:kPatrolMaxSec];
@@ -185,6 +195,8 @@ static NSString *FuTodayKey(void) {
     [d setInteger:_maxJoinPerRoom forKey:kMaxJoinPerRoom];
     [d setInteger:_dailyJoinLimit forKey:kDailyJoinLimit];
     [d setInteger:_patrolRoomTarget forKey:kPatrolRoomTarget];
+    [d setInteger:_maxDrawWaitSec forKey:kMaxDrawWaitSec];
+    [d setInteger:_drawWaitSec forKey:kDrawWaitSec];
     [d setInteger:_tapDelayMs forKey:kTapDelayMs];
     [d setObject:(_codeTemplate ?: @"口令") forKey:kCodeTemplate];
     [d setBool:_showFloatingBall forKey:kShowFloatingBall];
@@ -278,14 +290,12 @@ static NSDateFormatter *FuStampFormatter(void) {
     return fmt;
 }
 
-void FuLog(NSString *fmt, ...) {
-    if (!fmt) return;
-    va_list ap;
-    va_start(ap, fmt);
-    NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    if (!body) return;
+// 静默模式:开启后 FuLog 全部丢弃(诊断噪音/心跳/面板快照等),只留 FuLogKey 关键事件
+static BOOL fuQuietLog = NO;
+void FuSetQuietLog(BOOL quiet) { fuQuietLog = quiet; }
 
+// FuLog 与 FuLogKey 的公共落盘逻辑
+static void FuLogWrite(NSString *body) {
     NSLock *lock = FuLogLock();
     [lock lock];
     // formatter 复用;放在锁内,跨线程调用也安全
@@ -297,6 +307,27 @@ void FuLog(NSString *fmt, ...) {
     [lock unlock];
 
     NSLog(@"[Fudai] %@", body);
+}
+
+void FuLog(NSString *fmt, ...) {
+    if (!fmt) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    if (!body) return;
+    if (fuQuietLog) return;   // 静默模式:普通日志直接丢弃
+    FuLogWrite(body);
+}
+
+void FuLogKey(NSString *fmt, ...) {
+    if (!fmt) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    if (!body) return;
+    FuLogWrite(body);   // 关键事件:不受静默影响
 }
 
 void FuLogClear(void) {

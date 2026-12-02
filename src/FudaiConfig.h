@@ -69,6 +69,7 @@ extern NSString *FuPatrolModeName(FuPatrolMode mode);
 @property (assign, nonatomic) BOOL codeCommentAuto;   // 评论口令自动发送
 @property (assign, nonatomic) BOOL danmakuInfer;      // 弹幕口令推断(默认关:热评刷屏会被误当口令发出)
 @property (assign, nonatomic) BOOL autoFollow;        // 福袋条件含「关注」时自动点关注(默认开,免费安全)
+@property (assign, nonatomic) BOOL quietLog;           // 日志静默(默认关):开=只报关键事件(发现福袋/发口令/参与/开奖结果)
 @property (assign, nonatomic) BOOL roomPatrolAuto;    // 直播间自动巡逻(无福袋自动切台)
 @property (assign, nonatomic) BOOL winBanner;         // 中奖横幅提醒
 @property (assign, nonatomic) BOOL detectOnly;        // 仅检测模式(灰度观察)
@@ -80,6 +81,8 @@ extern NSString *FuPatrolModeName(FuPatrolMode mode);
 @property (assign, nonatomic) NSInteger maxJoinPerRoom;   // 单房间最多参与次数
 @property (assign, nonatomic) NSInteger dailyJoinLimit;   // 今日参与上限(0=不限)
 @property (assign, nonatomic) NSInteger patrolRoomTarget; // 巡逻房间目标数(0=不限)
+@property (assign, nonatomic) NSInteger maxDrawWaitSec;   // 只抢 N 秒内开奖的福袋(默认 300,0=不限),太久的不参与直接划走
+@property (assign, nonatomic) NSInteger drawWaitSec;      // 开奖后等待秒数(默认 60):期间无新福袋切下一间
 @property (assign, nonatomic) NSInteger tapDelayMs;       // 点按后的稳定等待(毫秒)
 @property (copy, nonatomic) NSString *codeTemplate;       // 口令兜底模板
 @property (assign, nonatomic) BOOL showFloatingBall;      // 显示悬浮球
@@ -108,6 +111,10 @@ extern NSString *FuPatrolModeName(FuPatrolMode mode);
 #pragma mark - 日志
 
 extern void FuLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+/// 关键事件日志:不受静默模式影响(发现福袋/发送口令/参与福袋/开奖结果)
+extern void FuLogKey(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+/// 静默模式开关(引擎按配置同步;开启后 FuLog 全部丢弃,FuLogKey 照常输出)
+extern void FuSetQuietLog(BOOL quiet);
 extern void FuLogClear(void);
 extern NSArray<NSString *> *FuLogLines(void);
 extern NSString *FuLogSnapshot(void);

@@ -79,6 +79,12 @@ extern BOOL FuIsOwnChrome(UIView *view);
 
 /// 参与状态直读:candidateState 原始值(nil=未知;逆向参考:==3 为候选/已参与态)
 + (NSNumber *)lotteryCandidateState;
+/// 当前福袋距开奖剩余秒数(数据模型 remainTime;nil=字段未就绪)
++ (NSNumber *)lotteryRemainSeconds;
+/// 本福袋是否已开奖(realDrawTime 出现或 status 进入开奖态)
++ (BOOL)lotteryHasDrawn;
+/// 开奖摘要(如「中奖名单 12 人」;未开奖返回 nil)
++ (NSString *)lotteryDrawSummary;
 
 /// 0.7.25 多条件福袋:当前福袋无法自动完成的条件描述(nil=全部可自动处理或字段未就绪)。
 /// 分类依据官方 description_p/内容:口令评论→自动发;关注→自动点(看 autoFollow 开关);

@@ -59,8 +59,12 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 @property (assign, nonatomic) BOOL running;
 @property (assign, nonatomic) BOOL inRoom;
 @property (assign, nonatomic) BOOL bagSeenInRoom;
+@property (assign, nonatomic) BOOL skipThisRound;       // 0.7.26:本轮跳过(剩余时间超限/条件无法自动完成)
 @property (strong, nonatomic) NSDate *bagAbsentSince;   // 0.7.24:福袋消失起点(连续消失10s判定一轮结束)
 @property (assign, nonatomic) NSInteger bagRoundCount;  // 0.7.24:本房间福袋轮次
+@property (strong, nonatomic) NSDate *drawWaitUntil;    // 0.7.26:开奖后等待截止时刻
+@property (assign, nonatomic) BOOL drawReported;        // 0.7.26:本福袋开奖结果已输出
+@property (assign, nonatomic) BOOL roomWinSeen;         // 0.7.26:本房间 detectWin 文本命中过(中奖依据)
 @property (assign, nonatomic) NSInteger joinedInRoom;
 @property (assign, nonatomic) NSInteger patrolWaitSec;      // 本房间「无福袋」判定时长(15~45 随机)
 @property (strong, nonatomic) NSDate *roomEnteredAt;
@@ -104,6 +108,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     self.running = YES;
     // 弹幕口令推断开关(默认关):关时只认官方数据模型/面板正则口令,不从公屏聊天猜
     [FudaiScan setDanmakuInferAllowed:[FudaiConfig shared].danmakuInfer];
+    FuSetQuietLog([FudaiConfig shared].quietLog);   // 0.7.26:日志静默模式同步
     [[FudaiConfig shared] refreshDayIfNeeded];
     [[FudaiProbe shared] runAsync];
 
@@ -122,6 +127,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 
 - (void)notifyConfigChanged {
     [FudaiScan setDanmakuInferAllowed:[FudaiConfig shared].danmakuInfer];
+    FuSetQuietLog([FudaiConfig shared].quietLog);   // 0.7.26:日志静默模式同步
     self.roomEnteredAt = [NSDate date];
     self.lastLogSignature = nil;
     [self fireStateChange];
@@ -170,6 +176,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     if (!self.inRoom) return;
 
     [self detectWin];
+    [self stepDrawMonitor];   // 0.7.26:开奖监控(参与过的福袋开奖后输出中奖/未中奖)
 
     BOOL detectOnly = cfg.detectOnly || cfg.patrolMode == FuPatrolModeDetectOnly;
     BOOL bagVisible = [FudaiScan hasVisibleViewMatching:FuBagTextKeys()];
@@ -180,6 +187,10 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
         if (!self.bagSeenInRoom) {
             self.bagSeenInRoom = YES;
             self.bagRoundCount += 1;
+            self.skipThisRound = NO;
+            self.drawReported = NO;
+            self.drawWaitUntil = nil;
+            self.roomWinSeen = NO;
             if (self.bagRoundCount > 1) {
                 // 0.7.24 关键修复:新一轮福袋必须重新发评论才算本轮参与——
                 // 每轮的口令条件独立判定,同口令去重标记必须清零,否则
@@ -188,15 +199,37 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
                 self.lastSentRedpackCode = nil;
                 self.pendingCode = nil;
                 self.lastCommentSentAt = nil;
-                FuLog(@"检测到福袋出现(第 %ld 轮,口令去重已重置)", (long)self.bagRoundCount);
+                FuLogKey(@"发现福袋(第 %ld 轮,口令去重已重置)", (long)self.bagRoundCount);
             } else {
-                FuLog(@"检测到福袋出现(第 1 轮)");
+                FuLogKey(@"发现福袋(第 1 轮)");
             }
-            // 0.7.25 多条件福袋:每轮报告一次无法自动完成的条件(分享/粉丝团/未知类型),
-            // 条件含「关注」且开关开时自动点关注(免费;粉丝团扣钻/分享需人工,绝不自动)
+            // 0.7.26 只抢 N 秒内开奖的福袋:数据模型 remainTime 直读,
+            // 超过上限的福袋等开奖太久(用户要求只抢 5 分钟内开奖的),直接划走。
+            NSNumber *remain = [FudaiScan lotteryRemainSeconds];
+            if (cfg.maxDrawWaitSec > 0 && remain.intValue > (int)cfg.maxDrawWaitSec) {
+                self.skipThisRound = YES;
+                FuLog(@"福袋剩余 %lds 超过只抢设置(%lds),本轮跳过",
+                      (long)remain.intValue, (long)cfg.maxDrawWaitSec);
+            }
+            // 0.7.25 多条件福袋:无法自动完成的条件(分享/粉丝团/未知类型)如实报告;
+            // 0.7.26 按用户要求:条件不成立就划走,不再干等。
             NSString *unhandled = [FudaiScan lotteryUnhandledConditionText];
             if (unhandled.length) {
                 FuLog(@"第 %ld 轮存在无法自动完成的条件:%@", (long)self.bagRoundCount, unhandled);
+                self.skipThisRound = YES;
+            }
+            // 0.7.26 关注条件受开关控制:开关(autoFollow)关闭时,含关注条件的福袋也划走
+            if (!cfg.autoFollow && [FudaiScan lotteryHasFollowCondition]) {
+                FuLog(@"福袋需关注主播,但「关注自动点」开关未开,本轮跳过");
+                self.skipThisRound = YES;
+            }
+            if (self.skipThisRound && cfg.patrolMode == FuPatrolModeFullPatrol && cfg.roomPatrolAuto
+                && !cfg.detectOnly) {
+                // 划走:把进房时刻拨到过去,maybePatrol 立即判定切台
+                FuLogKey(@"条件不满足,划走下一间");
+                self.roomEnteredAt = [NSDate distantPast];
+                [self maybePatrol];
+                return;
             }
             if (cfg.autoFollow && [FudaiScan lotteryHasFollowCondition]) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
@@ -218,9 +251,33 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
             self.bagSeenInRoom = NO;
             FuLog(@"福袋已结束(消失超10s),等待新一轮");
         }
+        // 0.7.26 开奖等待期:挡切台;到期仍无新福袋才切下一间
+        if (self.drawWaitUntil) {
+            NSDate *nowD = [NSDate date];
+            if ([nowD timeIntervalSinceDate:self.drawWaitUntil] >= 0) {
+                if (self.bagSeenInRoom) {
+                    self.drawWaitUntil = nil;   // 等待期间有新福袋,继续抢(轮报告处会重置)
+                } else {
+                    FuLogKey(@"开奖等待结束,无新福袋,切下一间");
+                    self.drawWaitUntil = nil;
+                    self.drawReported = NO;
+                    self.roomWinSeen = NO;
+                    self.roomEnteredAt = [NSDate distantPast];
+                    [self maybePatrol];
+                }
+            }
+            if (self.drawWaitUntil) {
+                [self logOnce:[NSString stringWithFormat:@"开奖等待中(剩 %.0fs),暂不切台",
+                               [self.drawWaitUntil timeIntervalSinceDate:nowD]]];
+            }
+            return;
+        }
         [self maybePatrol];
         return;
     }
+
+    // 0.7.26:本轮跳过(剩余时间超限/条件不成立)——不发评论不点参与
+    if (self.skipThisRound) return;
 
     if (detectOnly) {
         [self logOnce:@"仅检测模式:福袋可见,不参与"];
@@ -239,8 +296,12 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     FudaiConfig *cfg = [FudaiConfig shared];
     self.inRoom = YES;
     self.bagSeenInRoom = NO;
+    self.skipThisRound = NO;
     self.bagAbsentSince = nil;
     self.bagRoundCount = 0;
+    self.drawWaitUntil = nil;
+    self.drawReported = NO;
+    self.roomWinSeen = NO;
     self.joinedInRoom = 0;
     self.roomEnteredAt = [NSDate date];
     self.lastLogSignature = nil;
@@ -270,8 +331,12 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     FuLog(@"离开直播间,累计参与 %ld 次", (long)self.joinedInRoom);
     self.inRoom = NO;
     self.bagSeenInRoom = NO;
+    self.skipThisRound = NO;
     self.bagAbsentSince = nil;
     self.bagRoundCount = 0;
+    self.drawWaitUntil = nil;
+    self.drawReported = NO;
+    self.roomWinSeen = NO;
     self.joinedInRoom = 0;
     self.roomClassChain = nil;
     self.lastLogSignature = nil;
@@ -381,8 +446,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     self.lastJoinSuccessAt = [NSDate date];   // 8s 参与冷却起点
     self.joinedInRoom += 1;
     [cfg bumpJoin];
-    FuLog(@"%@参与成功(本房间第 %ld 次,今日第 %ld 次)",
-          superBag ? @"超级福袋" : @"普通福袋",
+    FuLogKey(@"已点击参与福袋(本房间第 %ld 次,今日第 %ld 次)",
           (long)self.joinedInRoom, (long)cfg.todayJoin);
     [self fireStateChange];
 
@@ -428,7 +492,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
         [FudaiScan injectComment:finalCode
                       completion:^(BOOL ok) {
             if (ok) {
-                FuLog(@"口令已发送:%@(%@)%@", finalCode, src, tpl ? @"·兜底" : @"");
+                FuLogKey(@"发送口令:%@(%@)%@", finalCode, src, tpl ? @"·兜底" : @"");
             } else {
                 // 发送失败:清掉去重标记,下一拍可重试(否则被标记卡住永不重试)
                 if ([finalCode isEqualToString:self.lastSentCommentCode]) self.lastSentCommentCode = nil;
@@ -542,7 +606,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
             self.lastSentCommentCode = rp;   // 双路径共享去重
             self.redpackSentInRoom += 1;
             [cfgRef bumpRedpack];
-            FuLog(@"红包口令已发送:%@(今日红包 %ld,本房间第 %ld 次)",
+            FuLogKey(@"红包口令已发送:%@(今日红包 %ld,本房间第 %ld 次)",
                   rp, (long)cfgRef.todayRedpack, (long)self.redpackSentInRoom);
             [self fireStateChange];
         }];
@@ -570,11 +634,32 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     NSDate *now = [NSDate date];
     if (self.lastWinAt && [now timeIntervalSinceDate:self.lastWinAt] < 20.0) return;
     self.lastWinAt = now;
+    self.roomWinSeen = YES;   // 0.7.26:开奖监控的中奖依据
     [cfg bumpWin];
-    FuLog(@"检测到中奖提示(今日第 %ld 次)", (long)cfg.todayWin);
+    FuLogKey(@"检测到中奖提示(今日第 %ld 次)", (long)cfg.todayWin);
     if (cfg.winBanner) {
         [FudaiBanner showWithText:[NSString stringWithFormat:@"🎉 福袋中奖 · 今日第 %ld 次", (long)cfg.todayWin]];
     }
+    [self fireStateChange];
+}
+
+// 0.7.26:开奖监控。本房间参与过的福袋,数据模型直读 realDrawTime/status,
+// 开奖后输出「中奖/未中奖」关键日志(静默模式下也输出),然后进入开奖等待期
+// (drawWaitSec 参数,默认 60s):期间无新福袋自动切下一间。
+- (void)stepDrawMonitor {
+    if (!self.joinedInRoom) return;           // 本房间参与过才有监控意义
+    if (self.drawReported) return;            // 结果已输出
+    if (![FudaiScan lotteryHasDrawn]) return; // 数据模型:未开奖
+    self.drawReported = YES;
+    FudaiConfig *cfg = [FudaiConfig shared];
+    if (self.roomWinSeen) {
+        FuLogKey(@"开奖结果:🎉 中奖!");
+    } else {
+        FuLogKey(@"开奖结果:未中奖%@", [FudaiScan lotteryDrawSummary] ?: @"");
+    }
+    NSInteger wait = MAX(10, cfg.drawWaitSec);
+    self.drawWaitUntil = [[NSDate date] dateByAddingTimeInterval:(NSTimeInterval)wait];
+    FuLog(@"已进入开奖等待期 %lds,期间无新福袋切下一间", (long)wait);
     [self fireStateChange];
 }
 
@@ -582,6 +667,7 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
 
 - (void)maybePatrol {
     FudaiConfig *cfg = [FudaiConfig shared];
+    if (self.drawWaitUntil) return;   // 0.7.26:开奖等待期不切台(到期处理在 tick 里)
     if (cfg.patrolMode != FuPatrolModeFullPatrol || !cfg.roomPatrolAuto) return;
     if (cfg.detectOnly) return;
     if (cfg.patrolRoomTarget > 0 && cfg.patrolRooms >= cfg.patrolRoomTarget) {
@@ -648,12 +734,15 @@ static NSArray<NSString *> *FuWinTextKeys(void) {
     [lines addObject:@"-- 开关 --"];
     [lines addObject:[NSString stringWithFormat:@"超级福袋自动参与:%d 普通福袋自动参与:%d 口令评论:%d",
                       cfg.superBagAuto, cfg.normalBagAuto, cfg.codeCommentAuto]];
-    [lines addObject:[NSString stringWithFormat:@"自动巡逻:%d 中奖横幅:%d 仅检测:%d 弹幕推断:%d",
-                      cfg.roomPatrolAuto, cfg.winBanner, cfg.detectOnly, cfg.danmakuInfer]];
+    [lines addObject:[NSString stringWithFormat:@"自动巡逻:%d 中奖横幅:%d 仅检测:%d 弹幕推断:%d 关注自动点:%d 日志静默:%d",
+                      cfg.roomPatrolAuto, cfg.winBanner, cfg.detectOnly, cfg.danmakuInfer,
+                      cfg.autoFollow, cfg.quietLog]];
     [lines addObject:@"-- 参数 --"];
     [lines addObject:[NSString stringWithFormat:@"切台判定 %ld~%lds  福袋等待 %lds  单房间上限 %ld  今日上限 %ld  巡逻目标 %ld",
                       (long)cfg.patrolMinSec, (long)cfg.patrolMaxSec, (long)cfg.bagWaitSec,
                       (long)cfg.maxJoinPerRoom, (long)cfg.dailyJoinLimit, (long)cfg.patrolRoomTarget]];
+    [lines addObject:[NSString stringWithFormat:@"只抢 %lds 内开奖(0=不限)  开奖后等待 %lds",
+                      (long)cfg.maxDrawWaitSec, (long)cfg.drawWaitSec]];
     [lines addObject:[NSString stringWithFormat:@"口令模板: %@", cfg.codeTemplate]];
     [lines addObject:@"-- 统计 --"];
     [lines addObject:[NSString stringWithFormat:@"今日参与 %ld · 今日中奖 %ld · 巡逻房间 %ld (归属日 %@)",

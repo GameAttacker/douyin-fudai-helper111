@@ -153,6 +153,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
 @property (strong, nonatomic) FudaiSwitchRow *codeRow;
 @property (strong, nonatomic) FudaiSwitchRow *danmakuRow;
 @property (strong, nonatomic) FudaiSwitchRow *followRow;
+@property (strong, nonatomic) FudaiSwitchRow *quietRow;
 @property (strong, nonatomic) FudaiSwitchRow *redpackRow;
 @property (strong, nonatomic) FudaiSwitchRow *instantRow;
 @property (strong, nonatomic) FudaiSwitchRow *patrolRow;
@@ -466,6 +467,10 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
                                       tint:[UIColor colorWithRed:0.30 green:0.62 blue:0.90 alpha:1.0]
                                      title:@"自动关注(福袋条件)"
                                   subtitle:@"默认开。福袋条件含「关注」时自动点关注,免费安全"];
+    self.quietRow = [self addSwitchRowTo:stack icon:@"speaker.slash.fill"
+                                      tint:[UIColor colorWithRed:0.55 green:0.55 blue:0.60 alpha:1.0]
+                                     title:@"日志静默"
+                                  subtitle:@"默认关。开:只报发现福袋/发送口令/参与/开奖结果"];
     self.redpackRow = [self addSwitchRowTo:stack icon:@"yensign.circle.fill"
                                       tint:[UIColor colorWithRed:1.0 green:0.42 blue:0.36 alpha:1.0]
                                      title:@"红包口令自动发送"
@@ -492,6 +497,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
     self.codeRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"code" on:on]; };
     self.danmakuRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"danmaku" on:on]; };
     self.followRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"follow" on:on]; };
+    self.quietRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"quiet" on:on]; };
     self.redpackRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"redpack" on:on]; };
     self.instantRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"instant" on:on]; };
     self.patrolRow.onToggle = ^(BOOL on) { [weakSelf featureChanged:@"patrol" on:on]; };
@@ -553,6 +559,12 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
                                        value:[NSString stringWithFormat:@"%ld", (long)cfg.bagWaitSec] numeric:YES]];
     [stack addArrangedSubview:[self paramRow:@"点按后稳定等待(毫秒)" key:@"tapDelayMs"
                                        value:[NSString stringWithFormat:@"%ld", (long)cfg.tapDelayMs] numeric:YES]];
+
+    [stack addArrangedSubview:FuSectionLabel(@"福袋筛选与开奖")];
+    [stack addArrangedSubview:[self paramRow:@"只抢N秒内开奖(0=不限)" key:@"maxDrawWaitSec"
+                                       value:[NSString stringWithFormat:@"%ld", (long)cfg.maxDrawWaitSec] numeric:YES]];
+    [stack addArrangedSubview:[self paramRow:@"开奖后等待(秒)" key:@"drawWaitSec"
+                                       value:[NSString stringWithFormat:@"%ld", (long)cfg.drawWaitSec] numeric:YES]];
 
     [stack addArrangedSubview:FuSectionLabel(@"参与上限")];
     [stack addArrangedSubview:[self paramRow:@"单房间最多参与" key:@"maxJoinPerRoom"
@@ -781,6 +793,11 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
     else if ([flag isEqualToString:@"code"]) cfg.codeCommentAuto = on;
     else if ([flag isEqualToString:@"danmaku"]) cfg.danmakuInfer = on;
     else if ([flag isEqualToString:@"follow"]) cfg.autoFollow = on;
+    else if ([flag isEqualToString:@"quiet"]) {
+        cfg.quietLog = on;
+        FuSetQuietLog(on);
+        if (on) FuLogKey(@"日志静默已开启:只报发现福袋/发送口令/参与/开奖结果");
+    }
     else if ([flag isEqualToString:@"redpack"]) cfg.redPacketAuto = on;
     else if ([flag isEqualToString:@"instant"]) cfg.instantGrab = on;
     else if ([flag isEqualToString:@"patrol"]) cfg.roomPatrolAuto = on;
@@ -862,6 +879,8 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
     else if ([key isEqualToString:@"patrolMaxSec"]) cfg.patrolMaxSec = MAX(cfg.patrolMinSec, value);
     else if ([key isEqualToString:@"bagWaitSec"]) cfg.bagWaitSec = MAX(2, value);
     else if ([key isEqualToString:@"tapDelayMs"]) cfg.tapDelayMs = MAX(100, value);
+    else if ([key isEqualToString:@"maxDrawWaitSec"]) cfg.maxDrawWaitSec = MAX(0, value);
+    else if ([key isEqualToString:@"drawWaitSec"]) cfg.drawWaitSec = MAX(10, value);
     else if ([key isEqualToString:@"maxJoinPerRoom"]) cfg.maxJoinPerRoom = MAX(1, value);
     else if ([key isEqualToString:@"dailyJoinLimit"]) cfg.dailyJoinLimit = MAX(0, value);
     else if ([key isEqualToString:@"patrolRoomTarget"]) cfg.patrolRoomTarget = MAX(0, value);
@@ -917,6 +936,7 @@ static UIButton *FuActionButton(NSString *title, UIImage *icon, UIColor *bg, UIC
     self.codeRow.on = cfg.codeCommentAuto;
     self.danmakuRow.on = cfg.danmakuInfer;
     self.followRow.on = cfg.autoFollow;
+    self.quietRow.on = cfg.quietLog;
     self.redpackRow.on = cfg.redPacketAuto;
     self.instantRow.on = cfg.instantGrab;
     self.patrolRow.on = cfg.roomPatrolAuto;

@@ -1652,6 +1652,69 @@ static NSMutableArray *sLotteryFragments = nil;
     return nil;
 }
 
+// 0.7.26:当前福袋距开奖剩余秒数。逆向 LotteryInfo 有 remainTime 字段
+// (protobuf Int64 秒),福袋一出现就能读到,不再需要等 JSB 或解析面板倒计时文本。
++ (NSNumber *)lotteryRemainSeconds {
+    id fragment = [self currentLotteryFragment];
+    if (!fragment) return nil;
+    @try {
+        id lottery = [fragment valueForKeyPath:@"store.currentLottery"];
+        if (!lottery) return nil;
+        id remain = [lottery valueForKey:@"remainTime"];
+        if ([remain isKindOfClass:[NSNumber class]] && [remain longLongValue] > 0) {
+            long long v = [remain longLongValue];
+            // 单位防御:福袋最长约 10 分钟,超过 24h 必然不是秒(按毫秒折算)
+            if (v > 86400) v /= 1000;
+            return @(v);
+        }
+        // 兜底:drawTime(Unix 秒时间戳)- 当前时间
+        id draw = [lottery valueForKey:@"drawTime"];
+        if ([draw isKindOfClass:[NSNumber class]] && [draw longLongValue] > 0) {
+            long long diff = [draw longLongValue] - (long long)[NSDate date].timeIntervalSince1970;
+            if (diff > 0) return @(diff);
+        }
+    } @catch (NSException *e) { }
+    return nil;
+}
+
+// 0.7.26:开奖判定。realDrawTime 出现(NSDate 或 Unix 时间戳)或 status 进入开奖态。
+// status 语义未完全确认,保守判定:任一信号命中即视为已开奖。
++ (BOOL)lotteryHasDrawn {
+    id fragment = [self currentLotteryFragment];
+    if (!fragment) return NO;
+    @try {
+        id lottery = [fragment valueForKeyPath:@"store.currentLottery"];
+        if (!lottery) return NO;
+        id drawn = [lottery valueForKey:@"realDrawTime"];
+        if ([drawn isKindOfClass:[NSDate class]]) return YES;
+        if ([drawn isKindOfClass:[NSNumber class]] && [drawn longLongValue] > 0) return YES;
+        id status = [lottery valueForKey:@"status"];
+        if ([status isKindOfClass:[NSNumber class]] && [status integerValue] >= 2) return YES;
+    } @catch (NSException *e) { }
+    return NO;
+}
+
+// 0.7.26:开奖摘要。luckyUsersArray 是中奖名单,数量可直读;
+// 名单元素是否有可与自己比对的 userId 字段待实测确认(先只报数量)。
++ (NSString *)lotteryDrawSummary {
+    id fragment = [self currentLotteryFragment];
+    if (!fragment) return nil;
+    @try {
+        id lottery = [fragment valueForKeyPath:@"store.currentLottery"];
+        if (!lottery) return nil;
+        NSArray *lucky = [lottery valueForKey:@"luckyUsersArray"];
+        id realCnt = [lottery valueForKey:@"realLuckyCount"];
+        if ([realCnt isKindOfClass:[NSNumber class]] && [realCnt integerValue] > 0) {
+            return [NSString stringWithFormat:@"(中奖名单 %ld 人)", (long)[realCnt integerValue]];
+        }
+        if ([lucky isKindOfClass:[NSArray class]] && lucky.count > 0) {
+            return [NSString stringWithFormat:@"(中奖名单 %lu 人)", (unsigned long)lucky.count];
+        }
+        return @"(中奖名单为空)";
+    } @catch (NSException *e) { }
+    return nil;
+}
+
 #pragma mark - 切台
 
 + (BOOL)switchToNextRoom {
